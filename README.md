@@ -39,45 +39,22 @@ dismiss or reject an alert, or approve an exception to a rule, and the agent rec
 ## 3. Architecture
 
 ```mermaid
-flowchart LR
-    subgraph Sources
-        D[Scanned documents<br/>PDF / JPG<br/>APPLICATION_DOCS_STAGE]
-        P[Home photos<br/>HOME_PHOTOS_STAGE]
-        I[Interview CSV<br/>INTERVIEW_RESPONSES_STAGE]
-        S[(School records SIS<br/>1.2M grade rows)]
-    end
+flowchart TB
+    A["1 · Documents arrive<br/>forms, report cards, certificates, bills,<br/>home-visit report and photos, interview CSV"]
+    B["2 · Cortex AI reads them (new files only)<br/>AI_PARSE_DOCUMENT · AI_EXTRACT · AI_COMPLETE vision"]
+    C["3 · Clean tables in SQL<br/>students, income, expenses, grades, visits"]
+    D["4 · Rules and alerts in SQL<br/>eligibility R1-R9, verified income, coverage"]
+    E["5 · Agent decision: SP_DECIDE_TRIAGE<br/>one action per application + action log"]
+    F["6 · Justification: SP_JUSTIFY_DECISIONS<br/>SQL template or AI_COMPLETE, validated in SQL"]
+    G["7 · Streamlit app for the committee"]
 
-    subgraph AI[Cortex AI - only for new files]
-        PARSE[AI_PARSE_DOCUMENT<br/>text + layout]
-        EXT[AI_EXTRACT<br/>versioned prompts<br/>DOC_TYPE_CONFIG]
-        VIS[AI_COMPLETE vision<br/>photo habitability]
-    end
+    S[("School records (SIS)<br/>1.2M grade rows")]
+    T["dbt: staging → quarantine → mart<br/>23 tests"]
+    H["Human review<br/>resolve / dismiss / reject alerts,<br/>approve exceptions"]
 
-    subgraph SQL[Deterministic SQL]
-        CLS[Classify documents]
-        CLEAN[Clean tables<br/>students, income, bills,<br/>grades, visits]
-        ALERT[Alerts + review queue]
-        DEC[SP_DECIDE_TRIAGE<br/>rules, coverage, action]
-    end
-
-    subgraph DBT[dbt]
-        STG[stg_sis_grades] --> Q[sis_grades_quarantine]
-        STG --> MART[mart_student_yearly_grades]
-    end
-
-    JUST[SP_JUSTIFY_DECISIONS<br/>AI_COMPLETE or SQL template<br/>+ SQL validation]
-    APP[Streamlit app<br/>committee + human review]
-    LOG[(AGENT_ACTION_LOG<br/>PIPELINE_RUN_LOG)]
-
-    D --> PARSE --> CLS --> EXT --> CLEAN
-    P --> VIS --> CLEAN
-    I --> CLEAN
-    S --> STG
-    MART --> DEC
-    CLEAN --> ALERT --> DEC --> JUST --> APP
-    APP -- resolve / reject / exception --> ALERT
-    DEC --> LOG
-    ALERT --> LOG
+    A --> B --> C --> D --> E --> F --> G
+    S --> T -->|official grades for R3 and R9| D
+    G --> H -->|recalculate| E
 ```
 
 `SP_RUN_PIPELINE('EXTERNADO_SJ')` runs the 10 steps in order:
@@ -197,8 +174,49 @@ and grades, report card grades, utility bills and the home visit. Labels are ent
 stored in `EXTRACTION_GROUND_TRUTH`. Accuracy is computed in `EXTRACTION_ACCURACY` and the errors are
 listed in `EXTRACTION_ERRORS` (`sql/15_extraction_labels.sql`).
 
-<!-- EVALUATION_RESULTS -->
-*Results pending: to be filled in after labeling.*
+**Overall: 80 / 85 fields correct, 94.1 %.**
+
+| Document type | Labeled | Correct | Accuracy |
+|---|---|---|---|
+| Report card | 22 | 22 | 100 % |
+| Utility bills | 7 | 7 | 100 % |
+| Socioeconomic form | 41 | 39 | 95.1 % |
+| Income certificate | 9 | 8 | 88.9 % |
+| Home visit report | 6 | 4 | 66.7 % |
+
+| Field group | Labeled | Accuracy |
+|---|---|---|
+| Report card grades | 16 | 100 % |
+| Expenses | 6 | 100 % |
+| Utility bills | 7 | 100 % |
+| Students (names, grades, fees) | 22 | 95.5 % |
+| Income | 20 | 95.0 % |
+| Identity (names, form number, school) | 10 | 90.0 % |
+| Home visit | 4 | 50.0 % |
+
+The 5 errors and how the system handles them:
+
+| Application | Field | AI value | True value | Handling |
+|---|---|---|---|---|
+| APP_023 | Home visit: date | 2016-11-30 | 2026-11-30 | Fixed with `MANUAL_CORRECTIONS`; the AI value is kept for audit |
+| APP_023 | Home visit: household members | 1 | 4 | Fixed with `MANUAL_CORRECTIONS` |
+| APP_023 | Income certificate: employee name | "Mujer Mujer le Mujer" | (anonymized, empty) | Not used in any rule |
+| APP_133 | Form: guardian 2 declared salary | $1250 | $750 | Fixed with `MANUAL_CORRECTIONS`; verified income uses $750 (the mother has no income certificate) |
+| APP_133 | Form: student 2 current fee | $103 | $168 | The "younger sibling pays a higher fee" alert is valid with either value. Grade 5 has no official 2027 fee, so the coverage calculation uses this value; it does not change the action (income over limit) but should be corrected with `MANUAL_CORRECTIONS` before the committee sets a coverage |
+
+Takeaways:
+
+- Report cards (including the grades table) and utility bills were 100 % correct, and so were all
+  expense totals.
+- The errors are dates, counts, amounts and names; 4 of the 5 are single fields of the form, the
+  certificate or the visit report.
+- None of the 5 errors changed an agent decision: all 3 decisions still match the ground truth.
+  The 3 errors that affect a rule (visit date, household members, declared salary) were caught and
+  fixed through `MANUAL_CORRECTIONS`, which keeps the original AI value for audit. One error (a fee used
+  in a provisional coverage calculation) was found only through labeling. This shows why labeled
+  evaluation matters even when the decisions are right. Rules also rely on
+  verified sources (income certificates, official school records), and alerts route doubtful values
+  to a human reviewer.
 
 > With 3 applications this demonstrates the evaluation method, not a statistically significant accuracy.
 
@@ -251,5 +269,5 @@ dbt build --project-dir dbt
 sql/         Snowflake objects and procedures (run order above)
 dbt/         dbt project: staging, quarantine and mart for the school records
 streamlit/   Committee app (Streamlit in Snowflake)
-docs/        dbt build output, prompt history
+docs/        dbt build output, prompt history, demo script
 ```
