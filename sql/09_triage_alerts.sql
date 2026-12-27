@@ -45,6 +45,8 @@ USING (
       ('BOLETA_GRADO_NO_COINCIDE',            'ALTA',  1, 'El grado de la boleta no es el grado del año anterior en el formulario', NULL, NULL, 1),
       ('BOLETA_NUEVO_INGRESO_COLEGIO_PROPIO', 'ALTA',  1, 'Nuevo ingreso con boleta de la propia institución', NULL, NULL, 1),
       ('BOLETA_SIN_ASIGNAR',                  'ALTA',  1, 'Boleta que no se pudo asignar a un estudiante', NULL, NULL, 1),
+      -- Solo informa: R3/R9 ya usan la nota oficial del SIS (14, mart de dbt).
+      ('BOLETA_NO_COINCIDE_REGISTRO',         'ALTA',  1, 'La nota final de la boleta difiere del registro oficial del colegio (SIS)', '{"tolerance": 0.1}', NULL, NULL),
       ('RECIBO_LUZ_FALTANTE',                 'ALTA',  1, 'Falta recibo de luz', NULL, NULL, 2),
       ('RECIBO_AGUA_FALTANTE',                'ALTA',  1, 'Falta recibo de agua', NULL, NULL, 2),
       ('CONSTANCIA_SIN_ASIGNAR',              'MEDIA', 1, 'Constancia de ingresos sin responsable asignado', NULL, NULL, NULL),
@@ -80,8 +82,28 @@ WITH alerts AS (
            OBJECT_CONSTRUCT('file', report_card_file, 'evidence', evidence,
                             'card_grade', card_grade_section, 'form_grade_prior_year', grade_prior_year,
                             'is_new_student', is_new_student) AS evidence
-    FROM REPORT_CARD_CHECKS
+    FROM REPORT_CARD_CHECKS c
     WHERE check_code <> 'OK'
+      -- Activo con registro oficial en el SIS: la boleta no se exige (14).
+      AND NOT (check_code = 'BOLETA_FALTANTE'
+               AND EXISTS (SELECT 1 FROM STG_SIS_PRIOR_YEAR p WHERE p.student_id = c.student_id))
+    UNION ALL
+    -- Boleta verificada vs registro oficial (SIS): NF por materia
+    SELECT r.application_id, r.student_id, 'BOLETA_NO_COINCIDE_REGISTRO',
+           r.student_id || '|' || r.subject_name,
+           r.subject_name || ': boleta ' || r.final_grade::STRING || ' vs SIS ' ||
+           p.nf_by_subject[r.subject_name]::STRING,
+           OBJECT_CONSTRUCT('file', r.source_file_path, 'evidence', r.evidence,
+                            'subject', r.subject_name, 'card_grade', r.final_grade,
+                            'sis_grade', p.nf_by_subject[r.subject_name],
+                            'sis_student_code', p.student_code, 'sis_year', p.academic_year)
+    FROM ACADEMIC_RECORDS r
+    JOIN REPORT_CARD_CHECKS c
+      ON c.student_id = r.student_id AND c.report_card_file = r.source_file_path AND c.check_code = 'OK'
+    JOIN STG_SIS_PRIOR_YEAR p ON p.student_id = r.student_id
+    JOIN ALERT_TYPES t ON t.issue_code = 'BOLETA_NO_COINCIDE_REGISTRO'
+    WHERE r.term = 'NF'
+      AND ABS(r.final_grade - p.nf_by_subject[r.subject_name]::NUMBER(5,2)) > t.params:tolerance::FLOAT
     UNION ALL
     -- Recibos de luz y agua
     SELECT application_id, NULL, check_code, service_type, check_message,

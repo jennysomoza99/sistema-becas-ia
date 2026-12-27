@@ -3,7 +3,12 @@ USE SCHEMA BOOTCAMP.STUDENT_JENNYSOMOZA;
 USE WAREHOUSE COMPUTE_WH;
 
 -- Paso 10: decisión del triaje -> TRIAGE_DECISIONS (tabla creada en 01). Sin IA.
--- Requiere: 01, 05a (REPORT_CARD_CHECKS, VERIFIED_INCOME), 05b, 07, 08, 09.
+-- Requiere: 01, 05a (REPORT_CARD_CHECKS, VERIFIED_INCOME), 05b, 07, 08, 09, 14 (STG_SIS_PRIOR_YEAR).
+--
+-- R3/R9: estudiantes activos enlazados al SIS usan las notas oficiales del año anterior
+-- (mart de dbt); si no hay registro oficial, la boleta verificada (check_code = OK).
+-- Solicitudes ya cerradas (TRIAGE_DECISIONS.is_closed) NO se re-evalúan: su decisión y su
+-- justificación quedan congeladas (nunca más IA). Reabrir = poner is_closed = FALSE a mano.
 --
 -- Por solicitud evalúa las reglas de ELIGIBILITY_RULES, lee la cola de revisión
 -- (AGENT_REVIEW_QUEUE + ALERT_TYPES.blocks_stage), calcula la cobertura y elige UNA acción.
@@ -44,6 +49,7 @@ DECLARE
     v_started   TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP();
     v_apps      INT DEFAULT 0;
     v_changed   INT DEFAULT 0;
+    v_frozen    INT DEFAULT 0;
     v_by_action VARIANT;
     v_unknown   VARIANT;
     v_detail    VARIANT;
@@ -75,11 +81,19 @@ BEGIN
         SELECT s.application_id, s.student_id, s.full_name, s.grade_number,
                c.form_grade_prior_year_number AS prior_grade_number,
                c.check_code AS card_check, a.is_new_student,
-               g.report_card_file, g.n_subjects, g.avg_nf, g.min_nf
+               g.report_card_file,
+               -- Fuente de notas: SIS (oficial) > boleta verificada
+               CASE WHEN p.student_id IS NOT NULL THEN 'SIS'
+                    WHEN g.avg_nf IS NOT NULL     THEN 'BOLETA' END AS grades_source,
+               p.student_code AS sis_student_code,
+               COALESCE(p.subjects_count,  g.n_subjects) AS n_subjects,
+               COALESCE(p.avg_final_grade, g.avg_nf)     AS avg_nf,
+               COALESCE(p.min_final_grade, g.min_nf)     AS min_nf
         FROM STUDENTS s
         JOIN apps a ON a.application_id = s.application_id
         LEFT JOIN REPORT_CARD_CHECKS c ON c.student_id = s.student_id
         LEFT JOIN grades g ON g.student_id = s.student_id
+        LEFT JOIN STG_SIS_PRIOR_YEAR p ON p.student_id = s.student_id
     ),
     student_rules AS (
         SELECT b.application_id, b.student_id, r.rule_id, r.stage, r.exceptionable,
@@ -109,6 +123,8 @@ BEGIN
                                 'is_new_student', b.is_new_student,
                                 'report_card_check', b.card_check,
                                 'report_card_file', b.report_card_file,
+                                'grades_source', b.grades_source,
+                                'sis_student_code', b.sis_student_code,
                                 'n_subjects_nf', b.n_subjects,
                                 'avg_nf', b.avg_nf, 'min_nf', b.min_nf,
                                 'params', r.params) AS detail
@@ -348,6 +364,11 @@ BEGIN
                       coverage_is_final, is_closed AS ta_closed
                FROM TRIAGE_ACTIONS WHERE active) ta
       ON ta.ta_inst = act.institution_id AND ta.ta_action = act.agent_action;
+    -- Congelar solicitudes cerradas: no se actualizan ni se vuelven a justificar.
+    DELETE FROM tmp_decisions d
+     USING TRIAGE_DECISIONS t
+     WHERE t.application_id = d.application_id AND t.is_closed;
+    v_frozen := SQLROWCOUNT;
     v_apps := (SELECT COUNT(*) FROM tmp_decisions);
 
     --------------------------------------------------------------------------
@@ -392,7 +413,8 @@ BEGIN
     v_by_action := (SELECT OBJECT_AGG(agent_action, n::VARIANT)
                     FROM (SELECT agent_action, COUNT(*) AS n FROM tmp_decisions GROUP BY agent_action));
     v_unknown := (SELECT ARRAY_AGG(DISTINCT agent_action) FROM tmp_decisions WHERE unknown_action);
-    v_detail := OBJECT_CONSTRUCT('applications', v_apps, 'changed', v_changed, 'by_action', v_by_action,
+    v_detail := OBJECT_CONSTRUCT('applications', v_apps, 'changed', v_changed,
+                                 'frozen_closed', v_frozen, 'by_action', v_by_action,
                                  'unknown_actions', v_unknown);
     INSERT INTO PIPELINE_RUN_LOG (run_id, step, status, rows_processed, detail, started_at)
         SELECT :v_run_id, 'DECIDE_TRIAGE', 'OK', :v_apps, :v_detail, :v_started;
