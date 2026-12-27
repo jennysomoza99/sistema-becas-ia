@@ -15,11 +15,14 @@ flagged as (
         r.subject_name,
         r.grade,
         r.exported_at,
-        -- duplicados: misma clave natural; se conserva la exportación más reciente
-        row_number() over (
-            partition by r.institution_id, r.student_code, r.academic_year, r.term, r.subject_name
-            order by r.exported_at desc, r.grade_row_id desc
-        ) as dup_rank,
+        -- duplicados: misma clave natural; se conserva la exportación más reciente.
+        -- Solo compiten filas que pasan las demás validaciones (una copia mala no desplaza a la válida).
+        iff(r.grade between 0 and 10 and s.student_code is not null,
+            row_number() over (
+                partition by r.institution_id, r.student_code, r.academic_year, r.term, r.subject_name,
+                             (r.grade between 0 and 10 and s.student_code is not null)
+                order by r.exported_at desc, r.grade_row_id desc
+            ), 1) as dup_rank,
         s.student_code is not null as student_exists
     from raw r
     left join {{ ref('stg_sis_students') }} s

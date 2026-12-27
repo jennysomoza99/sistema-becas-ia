@@ -14,12 +14,15 @@ models:
       - name: term
         tests:
           - accepted_values:
-              values: ['T1', 'T2', 'T3', 'NF']
+              arguments:
+                values: ['T1', 'T2', 'T3', 'NF']
       - name: subject_name
         tests:
           - accepted_values:
-              values: ['Lenguaje', 'Matemáticas', 'Sociales', 'Ciencias', 'Inglés']
+              arguments:
+                values: ['Lenguaje', 'Matemáticas', 'Sociales', 'Ciencias', 'Inglés']
       - name: rejection_reason
         tests:
           - accepted_values:
-              values: ['NOTA_NULA', 'NOTA_FUERA_DE_RANGO', 'ESTUDIANTE_INEXISTENTE', 'DUPLICADO']
+              arguments:
+                values: ['NOTA_NULA', 'NOTA_FUERA_DE_RANGO', 'ESTUDIANTE_INEXISTENTE', 'DUPLICADO']

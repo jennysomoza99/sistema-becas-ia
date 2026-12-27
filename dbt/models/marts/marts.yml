@@ -7,25 +7,29 @@ models:
       Lo consume el agente de triage para R3/R9 y para comparar contra la boleta extraída.
     tests:
       - unique_combination:
-          columns: ['institution_id', 'student_code', 'academic_year']
+          arguments:
+            columns: ['institution_id', 'student_code', 'academic_year']
     columns:
       - name: student_code
         tests:
           - not_null
           - relationships:
-              to: ref('stg_sis_students')
-              field: student_code
+              arguments:
+                to: ref('stg_sis_students')
+                field: student_code
       - name: subjects_count
         tests:
           - value_between:
-              min_value: 5
-              max_value: 5
+              arguments:
+                min_value: 5
+                max_value: 5
       - name: avg_final_grade
         tests:
           - not_null
           - value_between:
-              min_value: 0
-              max_value: 10
+              arguments:
+                min_value: 0
+                max_value: 10
       - name: r3_min_average
         tests: [not_null]
       - name: r9_passing_grade
