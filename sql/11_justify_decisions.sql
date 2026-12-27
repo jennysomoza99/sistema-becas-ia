@@ -384,7 +384,7 @@ BEGIN
         SELECT a.*,
                a.raw_result IS NOT NULL                                              AS ok_json,
                a.raw_result:accion::STRING = a.agent_action                           AS ok_action,
-               -- Prompt v3: cobertura_pct es obligatoria y vale -1 cuando la decisión no tiene cobertura.
+               -- cobertura_pct es obligatoria en el prompt y vale -1 cuando la decisión no tiene cobertura.
                COALESCE(TRY_TO_NUMBER(a.raw_result:cobertura_pct::STRING) = COALESCE(a.coverage_pct, -1), FALSE) AS ok_coverage,
                COALESCE(c.unknown_files, 0) = 0                                       AS ok_citations,
                -- Largo: palabras del texto <= max_words de la versión activa del prompt.

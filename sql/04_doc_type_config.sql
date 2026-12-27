@@ -5,8 +5,9 @@ USE WAREHOUSE COMPUTE_WH;
 -- Paso 4: configuración de extracción por institución y tipo de documento.
 -- Patrón metric_catalog del lab 1: las preguntas viven en una tabla, no en el SQL.
 -- El paso 05 hace JOIN con esta tabla y pasa response_format a AI_EXTRACT.
--- Para cambiar un prompt: inserta una NUEVA versión y desactiva la anterior;
--- cada corrida guarda en EXTRACTION_RUNS qué versión usó.
+-- Para cambiar un prompt: agrega una NUEVA versión (version + 1) y desactiva la anterior;
+-- cada corrida guarda en RAW_EXTRACTION_RUNS qué versión usó. reextract_scope decide si
+-- la versión nueva vuelve a extraer documentos ya procesados (ver DOC_TYPE_CONFIG).
 --
 -- Convenciones de todos los prompts:
 --   * Valores como TEXTO tal cual están escritos ("$1630.-"); SQL los normaliza.
@@ -32,8 +33,6 @@ CREATE TABLE IF NOT EXISTS DOC_TYPE_CONFIG (
     --   ALL           re-extrae todo el histórico (solo para evaluación; ignora ciclo y cierre).
     reextract_scope  VARCHAR(20) DEFAULT 'NEW_ONLY'
 );
--- Sin DEFAULT: con IF NOT EXISTS + DEFAULT, Snowflake falla si la columna ya existe.
-ALTER TABLE DOC_TYPE_CONFIG ADD COLUMN IF NOT EXISTS reextract_scope VARCHAR(20);
 
 -- Equivalencia de materias de la boleta -> materias canónicas del programa.
 CREATE TABLE IF NOT EXISTS SUBJECT_MAPPING (
@@ -42,8 +41,6 @@ CREATE TABLE IF NOT EXISTS SUBJECT_MAPPING (
     canonical_subject STRING,
     priority          INT DEFAULT 10   -- si varios patrones coinciden, gana el menor
 );
--- Sin DEFAULT (ver nota en DOC_TYPE_CONFIG); el MERGE siguiente asigna la prioridad.
-ALTER TABLE SUBJECT_MAPPING ADD COLUMN IF NOT EXISTS priority INT;
 
 MERGE INTO SUBJECT_MAPPING t
 USING (
@@ -81,371 +78,6 @@ WHEN NOT MATCHED THEN INSERT (institution_id, service_type, required)
     VALUES (s.institution_id, s.service_type, s.required);
 
 ------------------------------------------------------------------------------
--- Versión 1 de los prompts del Externado de San José
-------------------------------------------------------------------------------
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    -- 1. Formulario socioeconómico
-    SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
-           'formulario_socioeconomico' AS doc_type, 1 AS version, TRUE AS active,
-           'AI_EXTRACT' AS ai_function,
-           PARSE_JSON($${
-  "schema": {
-    "type": "object",
-    "properties": {
-      "form_number":         {"type": "string", "description": "Número del cuestionario en la portada, junto a 'No.'. Solo el número."},
-      "scholarship_year":    {"type": "string", "description": "Año del cuestionario en la portada (ciclo al que aplican), 4 dígitos."},
-      "submission_deadline": {"type": "string", "description": "Fecha límite de entrega de la portada en formato YYYY-MM-DD. NOT_FOUND si no aparece."},
-      "is_new_student":      {"type": "string", "description": "SI si en la portada aparece 'Nuevo ingreso'; de lo contrario NO."},
-
-      "students": {
-        "type": "object",
-        "description": "PRIMERA tabla de estudiantes, con columnas 'Nombres', 'Grado que cursará en 2027' y 'Cuota actual'. Solo filas con nombre o grado. NO uses la tabla 'Grado que cursó en el año 2026'.",
-        "column_ordering": ["student_name", "grade_next_year", "current_fee_raw"],
-        "properties": {
-          "student_name":    {"type": "array", "description": "Nombre del estudiante"},
-          "grade_next_year": {"type": "array", "description": "Grado que cursará en 2027, tal como está escrito"},
-          "current_fee_raw": {"type": "array", "description": "Cuota actual tal como está escrita"}
-        }
-      },
-      "students_evidence": {"type": "string", "description": "Página N: cita de las filas de la tabla 'Grado que cursará en 2027'."},
-
-      "prior_grades": {
-        "type": "object",
-        "description": "Tabla de DATOS DEL ESTUDIANTE con la columna 'Grado que cursó en el año 2026'. Solo se usa para verificar que la boleta adjunta corresponda.",
-        "column_ordering": ["student_name", "grade_prior_year"],
-        "properties": {
-          "student_name":     {"type": "array", "description": "Nombre del estudiante"},
-          "grade_prior_year": {"type": "array", "description": "Grado que cursó en 2026"}
-        }
-      },
-
-      "father_status":           {"type": "string", "description": "Sección DATOS DEL PADRE: 'fallecido' si dice fallecido, 'ausente' si indica que no vive con la familia o no aporta, 'presente' si hay datos, NOT_FOUND si la sección está vacía."},
-      "father_gross_salary_raw": {"type": "string", "description": "Sección DATOS DEL PADRE, respuesta a '¿Cuál es su salario sin descuentos?' tal como está escrita (es el salario BRUTO). NOT_FOUND si está vacía."},
-      "father_employment_type":  {"type": "string", "description": "Sección DATOS DEL PADRE: formal (empleado con patrono), informal (ingresos variables o sin patrono), negocio_propio, desempleado, fallecido o NOT_FOUND."},
-      "father_evidence":         {"type": "string", "description": "Página N: cita textual de la sección DATOS DEL PADRE sobre su estado, empleo y salario."},
-
-      "mother_status":           {"type": "string", "description": "Sección DATOS DE LA MADRE: 'fallecida', 'ausente', 'presente' o NOT_FOUND, con el mismo criterio que para el padre."},
-      "mother_gross_salary_raw": {"type": "string", "description": "Sección DATOS DE LA MADRE, respuesta a '¿Cuál es su salario sin descuentos?' tal como está escrita (salario BRUTO). NOT_FOUND si está vacía."},
-      "mother_employment_type":  {"type": "string", "description": "Sección DATOS DE LA MADRE: formal, informal, negocio_propio, desempleado, fallecida o NOT_FOUND."},
-      "mother_evidence":         {"type": "string", "description": "Página N: cita textual de la sección DATOS DE LA MADRE sobre su estado, empleo y salario."},
-
-      "declared_total_income_raw": {"type": "string", "description": "Respuesta a '¿Cuál es el ingreso total mensual del grupo familiar?' tal como está escrita. NOT_FOUND si está vacía."},
-      "family_net_income_raw":     {"type": "string", "description": "Cuadro de ingresos y egresos, fila 'Ingreso familiar Neto' (ingreso CON descuentos), tal como está escrito. NOT_FOUND si está vacía."},
-      "total_expenses_raw":        {"type": "string", "description": "Cuadro de ingresos y egresos, fila 'Total, de egresos', tal como está escrito. NOT_FOUND si está vacía."},
-      "balance_raw":               {"type": "string", "description": "Cuadro de ingresos y egresos, fila 'Saldo (ingreso neto menos total de egresos)', tal como está escrito. NOT_FOUND si está vacía."},
-      "income_table_evidence":     {"type": "string", "description": "Página N: cita textual de las filas 'Ingreso familiar Neto', 'Total, de egresos' y 'Saldo' del cuadro de ingresos y egresos."},
-
-      "family_notes": {"type": "string", "description": "Página N: cita textual de cualquier nota sobre fallecimiento, abandono, desempleo, enfermedad o remesas. NOT_FOUND si no hay."}
-    }
-  }
-}$$) AS response_format,
-           PARSE_JSON('{"students": 3, "prior_grades": 4, "father": 5, "mother": 6, "family": 7, "income_table": 8}') AS page_hints,
-           'v1: bruto por padre/madre (págs. 5-6) separado del neto familiar (pág. 8); hermanos desde la primera tabla (pág. 3).' AS notes
-
-    UNION ALL
-    -- 2. Constancia de ingresos (una persona por constancia)
-    SELECT 'EXTERNADO_SJ', 'EXTERNADO_SJ_FORM', 'constancia_ingresos', 1, TRUE, 'AI_EXTRACT',
-           PARSE_JSON($${
-  "schema": {
-    "type": "object",
-    "properties": {
-      "employee_name":        {"type": "string", "description": "Nombre de la persona a quien se refiere la constancia. NOT_FOUND si está tachado o en blanco."},
-      "employee_gender_hint": {"type": "string", "description": "'masculino' si dice Señor/Licenciado/el, 'femenino' si dice Señora/Licenciada/la, NOT_FOUND si no se distingue."},
-      "employer":             {"type": "string", "description": "Nombre de la empresa o institución que emite la constancia."},
-      "job_title":            {"type": "string", "description": "Cargo que desempeña."},
-      "employment_start":     {"type": "string", "description": "Fecha desde la que trabaja, YYYY-MM-DD si es posible. NOT_FOUND si no aparece."},
-      "gross_salary_raw":     {"type": "string", "description": "Salario o ingreso mensual ANTES de descuentos (sueldo base, ingreso mensual o total de ingreso promedio), tal como está escrito."},
-      "total_deductions_raw": {"type": "string", "description": "Total de descuentos (ISSS, AFP, renta, préstamos), tal como está escrito. NOT_FOUND si no aparece."},
-      "net_salary_raw":       {"type": "string", "description": "Salario LÍQUIDO después de descuentos: la línea 'Total a pagar', 'Líquido a recibir' o equivalente, tal como está escrita. NOT_FOUND si la constancia no la indica. NO es el salario bruto."},
-      "net_salary_evidence":  {"type": "string", "description": "Página N: cita textual de la línea del salario líquido y de la línea del bruto."}
-    }
-  }
-}$$),
-           PARSE_JSON('{"all": 1}'),
-           'v1: el verificado usa net_salary (líquido). Si falta, el paso 06 lo marca para revisión.'
-
-    UNION ALL
-    -- 3. Boleta de notas (una por estudiante)
-    SELECT 'EXTERNADO_SJ', 'EXTERNADO_SJ_FORM', 'boleta_notas', 1, TRUE, 'AI_EXTRACT',
-           PARSE_JSON($${
-  "schema": {
-    "type": "object",
-    "properties": {
-      "student_name":   {"type": "string", "description": "Nombre del estudiante en la boleta. NOT_FOUND si no aparece."},
-      "grade_section":  {"type": "string", "description": "Grado y sección que aparece en la boleta (por ejemplo '9M'), tal como está escrito."},
-      "school_year":    {"type": "string", "description": "Año lectivo de la boleta, 4 dígitos. NOT_FOUND si no aparece."},
-      "school_name":    {"type": "string", "description": "Nombre del centro educativo que emite la boleta."},
-      "grades": {
-        "type": "object",
-        "description": "Tabla de calificaciones: una fila por asignatura con las notas de cada trimestre y la nota final.",
-        "column_ordering": ["subject_name", "term_1", "term_2", "term_3", "final_grade"],
-        "properties": {
-          "subject_name": {"type": "array", "description": "Nombre completo de la asignatura, incluido su código si aparece (por ejemplo 'CV Ciudadanía y Valores')"},
-          "term_1":       {"type": "array", "description": "Nota del trimestre I"},
-          "term_2":       {"type": "array", "description": "Nota del trimestre II"},
-          "term_3":       {"type": "array", "description": "Nota del trimestre III"},
-          "final_grade":  {"type": "array", "description": "Nota final (N.F.)"}
-        }
-      },
-      "grades_evidence": {"type": "string", "description": "Página N: cita del encabezado de la boleta (nombre, grado y año)."}
-    }
-  }
-}$$),
-           PARSE_JSON('{"all": 1}'),
-           'v1: materias canónicas vía SUBJECT_MAPPING; grado/año se comparan con prior_grades del formulario.'
-
-    UNION ALL
-    -- 4. Recibo de servicio (luz, agua, internet, teléfono)
-    SELECT 'EXTERNADO_SJ', 'EXTERNADO_SJ_FORM', 'recibo_servicio', 1, TRUE, 'AI_EXTRACT',
-           PARSE_JSON($${
-  "schema": {
-    "type": "object",
-    "properties": {
-      "service_type":   {"type": "string", "description": "Tipo de servicio: luz, agua, internet, telefono u otro."},
-      "provider":       {"type": "string", "description": "Empresa que emite el recibo."},
-      "account_holder": {"type": "string", "description": "Nombre del titular del servicio. NOT_FOUND si no aparece."},
-      "service_address":{"type": "string", "description": "Dirección del servicio tal como aparece."},
-      "billing_period": {"type": "string", "description": "Mes o periodo facturado, tal como aparece."},
-      "amount_due_raw": {"type": "string", "description": "Total a pagar del periodo, tal como está escrito. NO el saldo anterior ni la mora."},
-      "amount_evidence":{"type": "string", "description": "Página N: cita textual de la línea del total a pagar."}
-    }
-  }
-}$$),
-           PARSE_JSON('{"all": 1}'),
-           'v1: los recibos solo prueban la entrega de luz y agua (REQUIRED_UTILITY_SERVICES); el monto es informativo.'
-) s
-ON  t.institution_id = s.institution_id
-AND t.doc_type       = s.doc_type
-AND t.version        = s.version
-WHEN MATCHED THEN UPDATE SET
-    form_template_id = s.form_template_id, active = s.active, ai_function = s.ai_function,
-    response_format = s.response_format, page_hints = s.page_hints, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, page_hints, notes)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, s.active, s.ai_function,
-            s.response_format, s.page_hints, s.notes);
-
-------------------------------------------------------------------------------
--- Versión 2 del formulario socioeconómico (2026-12-24)
-------------------------------------------------------------------------------
--- Cambios respecto a v1:
---   * Las hojas "Datos del padre" (pág. 5) y "Datos de la madre" (pág. 6) son
---     RESPONSABLE 1 y RESPONSABLE 2: quien las llena puede ser abuelo/a, tío/a,
---     hermano/a mayor o tutor. Se extrae nombre, parentesco, empleador y puesto
---     para asignar constancias por nombre/empleador/puesto (no por género).
---   * Aportes de hermanos (final de pág. 7) y remesas (inicio de pág. 8).
--- Al activarla, SP_EXTRACT_DOCUMENTS vuelve a extraer SOLO los formularios.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
-           'formulario_socioeconomico' AS doc_type, 2 AS version, TRUE AS active,
-           'AI_EXTRACT' AS ai_function,
-           PARSE_JSON($${
-  "schema": {
-    "type": "object",
-    "properties": {
-      "form_number":         {"type": "string", "description": "Número del cuestionario en la portada, junto a 'No.'. Solo el número."},
-      "scholarship_year":    {"type": "string", "description": "Año del cuestionario en la portada (ciclo al que aplican), 4 dígitos."},
-      "submission_deadline": {"type": "string", "description": "Fecha límite de entrega de la portada en formato YYYY-MM-DD. NOT_FOUND si no aparece."},
-      "is_new_student":      {"type": "string", "description": "SI si en la portada aparece 'Nuevo ingreso'; de lo contrario NO."},
-
-      "students": {
-        "type": "object",
-        "description": "PRIMERA tabla de estudiantes, con columnas 'Nombres', 'Grado que cursará en 2027' y 'Cuota actual'. Solo filas con nombre o grado. NO uses la tabla 'Grado que cursó en el año 2026'.",
-        "column_ordering": ["student_name", "grade_next_year", "current_fee_raw"],
-        "properties": {
-          "student_name":    {"type": "array", "description": "Nombre del estudiante"},
-          "grade_next_year": {"type": "array", "description": "Grado que cursará en 2027, tal como está escrito"},
-          "current_fee_raw": {"type": "array", "description": "Cuota actual tal como está escrita"}
-        }
-      },
-      "students_evidence": {"type": "string", "description": "Página N: cita de las filas de la tabla 'Grado que cursará en 2027'."},
-
-      "prior_grades": {
-        "type": "object",
-        "description": "Tabla de DATOS DEL ESTUDIANTE con la columna 'Grado que cursó en el año 2026'. Solo se usa para verificar que la boleta adjunta corresponda.",
-        "column_ordering": ["student_name", "grade_prior_year"],
-        "properties": {
-          "student_name":     {"type": "array", "description": "Nombre del estudiante"},
-          "grade_prior_year": {"type": "array", "description": "Grado que cursó en 2026"}
-        }
-      },
-
-      "guardian_1_name":            {"type": "string", "description": "Sección titulada DATOS DEL PADRE (responsable 1): nombre y apellidos escritos. NOT_FOUND si están vacíos o solo dice 'Fallecido'."},
-      "guardian_1_relationship":    {"type": "string", "description": "Sección DATOS DEL PADRE: parentesco con el estudiante de quien llenó la sección: padre, madre, abuelo, abuela, tio, tia, hermano, hermana, tutor u otro. Usa 'padre' si no se indica otro parentesco y hay datos. NOT_FOUND si la sección está vacía."},
-      "guardian_1_status":          {"type": "string", "description": "Sección DATOS DEL PADRE: 'fallecido' si dice fallecido, 'ausente' si no vive con la familia o no aporta, 'presente' si hay datos, NOT_FOUND si está vacía."},
-      "guardian_1_employer":        {"type": "string", "description": "Sección DATOS DEL PADRE: respuesta a '¿Dónde trabaja?' tal como está escrita. NOT_FOUND si está vacía."},
-      "guardian_1_job_title":       {"type": "string", "description": "Sección DATOS DEL PADRE: respuesta a '¿Qué puesto desempeña?' o profesión. NOT_FOUND si está vacía."},
-      "guardian_1_employment_type": {"type": "string", "description": "Sección DATOS DEL PADRE: formal (empleado con patrono), informal (ingresos variables o sin patrono), negocio_propio, desempleado, fallecido o NOT_FOUND."},
-      "guardian_1_gross_salary_raw":{"type": "string", "description": "Sección DATOS DEL PADRE: respuesta a '¿Cuál es su salario sin descuentos?' tal como está escrita (salario BRUTO). NOT_FOUND si está vacía."},
-      "guardian_1_evidence":        {"type": "string", "description": "Página N: cita textual de la sección DATOS DEL PADRE sobre nombre, empleo, puesto y salario. Siempre inicia con 'Página N:'."},
-
-      "guardian_2_name":            {"type": "string", "description": "Sección titulada DATOS DE LA MADRE (responsable 2): nombre y apellidos escritos. NOT_FOUND si están vacíos o solo dice 'Fallecida'."},
-      "guardian_2_relationship":    {"type": "string", "description": "Sección DATOS DE LA MADRE: parentesco con el estudiante de quien llenó la sección: madre, padre, abuela, abuelo, tia, tio, hermana, hermano, tutor u otro. Usa 'madre' si no se indica otro parentesco y hay datos. NOT_FOUND si la sección está vacía."},
-      "guardian_2_status":          {"type": "string", "description": "Sección DATOS DE LA MADRE: 'fallecido' si dice fallecida, 'ausente' si no vive con la familia o no aporta, 'presente' si hay datos, NOT_FOUND si está vacía."},
-      "guardian_2_employer":        {"type": "string", "description": "Sección DATOS DE LA MADRE: respuesta a '¿Dónde trabaja?' tal como está escrita. NOT_FOUND si está vacía."},
-      "guardian_2_job_title":       {"type": "string", "description": "Sección DATOS DE LA MADRE: respuesta a '¿Qué puesto desempeña?' o profesión. NOT_FOUND si está vacía."},
-      "guardian_2_employment_type": {"type": "string", "description": "Sección DATOS DE LA MADRE: formal, informal, negocio_propio, desempleado, fallecido o NOT_FOUND."},
-      "guardian_2_gross_salary_raw":{"type": "string", "description": "Sección DATOS DE LA MADRE: respuesta a '¿Cuál es su salario sin descuentos?' tal como está escrita (salario BRUTO). NOT_FOUND si está vacía."},
-      "guardian_2_evidence":        {"type": "string", "description": "Página N: cita textual de la sección DATOS DE LA MADRE sobre nombre, empleo, puesto y salario. Siempre inicia con 'Página N:'."},
-
-      "sibling_contributions": {
-        "type": "object",
-        "description": "Final de la sección DATOS DE LA FAMILIA: respuesta a 'Si alguno de sus hermanos o hermanas trabajan, mencione dónde y el aporte económico que dan a la familia'. Una fila por hermano que aporta. Vacío si no hay respuesta.",
-        "column_ordering": ["contributor_name", "workplace", "contribution_raw"],
-        "properties": {
-          "contributor_name": {"type": "array", "description": "Nombre o parentesco del hermano/hermana que aporta"},
-          "workplace":        {"type": "array", "description": "Dónde trabaja"},
-          "contribution_raw": {"type": "array", "description": "Aporte económico mensual tal como está escrito"}
-        }
-      },
-      "sibling_contributions_evidence": {"type": "string", "description": "Página N: cita textual de la respuesta sobre hermanos que trabajan. NOT_FOUND si está vacía."},
-
-      "receives_remittance":     {"type": "string", "description": "Respuesta a '¿Envían alguna ayuda a su familia?' (familiar en el extranjero): SI, NO o NOT_FOUND si está vacía."},
-      "remittance_relationship": {"type": "string", "description": "Respuesta a '¿Qué parentesco tiene?' del familiar en el extranjero. NOT_FOUND si está vacía."},
-      "remittance_amount_raw":   {"type": "string", "description": "Respuesta a '¿con cuánto ayudan mensualmente?' tal como está escrita. NOT_FOUND si está vacía o solo tiene puntos."},
-      "remittance_evidence":     {"type": "string", "description": "Página N: cita textual de las preguntas sobre familiar en Estados Unidos y ayuda mensual."},
-
-      "declared_total_income_raw": {"type": "string", "description": "Respuesta a '¿Cuál es el ingreso total mensual del grupo familiar?' tal como está escrita. NOT_FOUND si está vacía."},
-      "family_net_income_raw":     {"type": "string", "description": "Cuadro de ingresos y egresos, fila 'Ingreso familiar Neto' (ingreso CON descuentos), tal como está escrito. NOT_FOUND si está vacía."},
-      "total_expenses_raw":        {"type": "string", "description": "Cuadro de ingresos y egresos, fila 'Total, de egresos', tal como está escrito. NOT_FOUND si está vacía."},
-      "balance_raw":               {"type": "string", "description": "Cuadro de ingresos y egresos, fila 'Saldo (ingreso neto menos total de egresos)', tal como está escrito. NOT_FOUND si está vacía."},
-      "income_table_evidence":     {"type": "string", "description": "Página N: cita textual de las filas 'Ingreso familiar Neto', 'Total, de egresos' y 'Saldo' del cuadro de ingresos y egresos."},
-
-      "family_notes": {"type": "string", "description": "Página N: cita textual de cualquier nota sobre fallecimiento, abandono, desempleo o enfermedad. NOT_FOUND si no hay."}
-    }
-  }
-}$$) AS response_format,
-           PARSE_JSON('{"students": 3, "prior_grades": 4, "guardian_1": 5, "guardian_2": 6, "family_and_siblings": 7, "remittances_and_income_table": 8}') AS page_hints,
-           'v2: responsables 1/2 con nombre, parentesco, empleador y puesto; aportes de hermanos (pág. 7); remesas (pág. 8).' AS notes
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET
-    form_template_id = s.form_template_id, active = s.active, ai_function = s.ai_function,
-    response_format = s.response_format, page_hints = s.page_hints, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, page_hints, notes)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, s.active, s.ai_function,
-            s.response_format, s.page_hints, s.notes);
-
--- La v1 queda como historial (los resultados que produjo siguen en RAW_EXTRACTION_RESULTS).
-UPDATE DOC_TYPE_CONFIG SET active = FALSE
-WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'formulario_socioeconomico' AND version = 1;
-
-------------------------------------------------------------------------------
--- Versión 3 del formulario socioeconómico (2026-12-24): prompts sin año
-------------------------------------------------------------------------------
--- Mismo esquema y claves que v2; solo cambia el texto: "Grado que cursará en 2027"
--- -> "el año del ciclo", para que la plantilla sirva en 2028, 2029... sin editarla.
--- reextract_scope = NEW_ONLY: NO vuelve a extraer los formularios ya extraídos con v2
--- (costo 0 hoy); se usa con los formularios nuevos.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 3 AS version, ai_function,
-           PARSE_JSON(
-               REPLACE(REPLACE(REPLACE(REPLACE(response_format::STRING,
-                   'Grado que cursará en 2027, tal como',
-                   'Grado que cursará en el año del ciclo (columna \'Grado que cursará en ...\'), tal como'),
-                   '\'Grado que cursará en 2027\'',
-                   '\'Grado que cursará en ...\' (año del ciclo)'),
-                   '\'Grado que cursó en el año 2026\'',
-                   '\'Grado que cursó en el año ...\' (año anterior al ciclo)'),
-                   'Grado que cursó en 2026',
-                   'Grado que cursó el año anterior al ciclo')) AS response_format,
-           page_hints,
-           'v3: igual que v2, sin años fijos en los prompts.' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'formulario_socioeconomico' AND version = 2
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET
-    form_template_id = s.form_template_id, ai_function = s.ai_function,
-    response_format = s.response_format, page_hints = s.page_hints, notes = s.notes,
-    reextract_scope = 'NEW_ONLY'
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, page_hints, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.page_hints, s.notes, 'NEW_ONLY');
-
--- Una sola versión activa: v3. v1 y v2 quedan como historial.
-UPDATE DOC_TYPE_CONFIG SET active = (version = 3)
-WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'formulario_socioeconomico';
-
--- Versiones anteriores a reextract_scope: se tratan como NEW_ONLY.
-UPDATE DOC_TYPE_CONFIG SET reextract_scope = 'NEW_ONLY' WHERE reextract_scope IS NULL;
-
--- Verificación: v3 ya no menciona años (espera 0).
-SELECT REGEXP_COUNT(response_format::STRING, '202[0-9]') AS year_mentions
-FROM DOC_TYPE_CONFIG
-WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'formulario_socioeconomico' AND version = 3;
-
-------------------------------------------------------------------------------
--- Informe de visita domiciliar (etapa 3), versión 1 (2026-12-26)
-------------------------------------------------------------------------------
--- Documento escaneado y escrito a mano (8 págs.). Cada bloque lleva su cita "Página N:".
--- Los gastos se extraen como TABLA y la suma la hace SQL (HOME_VISITS.expenses_total):
--- la IA no suma. Lo usan HOME_VISITS (05b) y las alertas de consistencia (09).
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
-           'informe_visita' AS doc_type, 1 AS version, TRUE AS active, 'AI_EXTRACT' AS ai_function,
-           PARSE_JSON($${
-  "schema": {
-    "type": "object",
-    "properties": {
-      "visit_date":  {"type": "string", "description": "Fecha en que se realizó la visita (sección final o portada), formato YYYY-MM-DD. NOT_FOUND si no aparece."},
-      "evaluator":   {"type": "string", "description": "Nombre de la persona que realizó la visita o evaluación (sección final). NOT_FOUND si no aparece."},
-
-      "household_members":  {"type": "string", "description": "Cantidad de personas con nombre en la tabla de personas que viven en la vivienda. Solo el número."},
-      "household_evidence": {"type": "string", "description": "Página N: cita de las filas de la tabla de personas que viven en la vivienda."},
-
-      "guardian_1_employment_type": {"type": "string", "description": "Tabla de situación laboral, fila del papá o responsable 1: formal, informal, negocio_propio, desempleado o NOT_FOUND."},
-      "guardian_1_net_income_raw":  {"type": "string", "description": "Tabla de situación laboral, fila del papá o responsable 1: ingreso mensual líquido tal como está escrito. NOT_FOUND si está vacío."},
-      "guardian_2_employment_type": {"type": "string", "description": "Tabla de situación laboral, fila de la mamá o responsable 2: formal, informal, negocio_propio, desempleado o NOT_FOUND."},
-      "guardian_2_net_income_raw":  {"type": "string", "description": "Tabla de situación laboral, fila de la mamá o responsable 2: ingreso mensual líquido tal como está escrito. NOT_FOUND si está vacío."},
-      "income_evidence":            {"type": "string", "description": "Página N: cita textual de la tabla de situación laboral (ocupación, tipo de empleo e ingreso líquido)."},
-
-      "expenses": {
-        "type": "object",
-        "description": "Tabla de gastos del mes: una fila por concepto que tenga un monto escrito mayor que cero. Omite filas vacías o en cero. NO incluyas filas de total.",
-        "column_ordering": ["concept", "amount_raw"],
-        "properties": {
-          "concept":    {"type": "array", "description": "Concepto del gasto"},
-          "amount_raw": {"type": "array", "description": "Monto mensual tal como está escrito"}
-        }
-      },
-      "expenses_evidence": {"type": "string", "description": "Página N: cita de la tabla de gastos del mes."},
-      "has_debts":         {"type": "string", "description": "Respuesta sobre préstamos o deudas: SI, NO o NOT_FOUND."},
-
-      "habitability":     {"type": "string", "description": "Condición de habitabilidad marcada: Buena, Regular, Hacinamiento o Riesgo. NOT_FOUND si no hay marca."},
-      "basic_services":   {"type": "string", "description": "Servicios básicos marcados (agua, luz, sanitario, tren de aseo, internet...), separados por coma."},
-      "housing_tenure":   {"type": "string", "description": "Tenencia de la vivienda marcada: Propia, Alquilada, Prestada u Otra."},
-      "housing_evidence": {"type": "string", "description": "Página N: cita de la sección de vivienda (tenencia, habitaciones, servicios y habitabilidad)."},
-
-      "income_stability":      {"type": "string", "description": "Estabilidad de los ingresos según el evaluador: Estable, Variable o Muy variable."},
-      "evaluator_consistency": {"type": "string", "description": "Consistencia del nivel de vida con los ingresos declarados según el evaluador: Alta, Media o Baja."},
-      "evaluator_notes":       {"type": "string", "description": "Página N: cita textual de las observaciones o conclusión del evaluador."}
-    }
-  }
-}$$) AS response_format,
-           PARSE_JSON('{"household": 2, "employment": 3, "expenses": 4, "housing": 5, "vulnerability": 6, "evaluator": 8}') AS page_hints,
-           'v1: informe de visita; gastos como tabla (la suma la hace SQL).' AS notes
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET
-    form_template_id = s.form_template_id, ai_function = s.ai_function,
-    response_format = s.response_format, page_hints = s.page_hints, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, page_hints, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, s.active, s.ai_function,
-            s.response_format, s.page_hints, s.notes, 'NEW_ONLY');
-
-------------------------------------------------------------------------------
 -- Instituciones: datos que cambian de un colegio a otro (no van en el código)
 ------------------------------------------------------------------------------
 --   display_name    nombre que usan los prompts ({institution_name})
@@ -468,335 +100,615 @@ WHEN NOT MATCHED THEN INSERT (institution_id, display_name, issuer_pattern)
     VALUES (s.institution_id, s.display_name, s.issuer_pattern);
 
 ------------------------------------------------------------------------------
--- Prompt de justificación (AI_COMPLETE), versión 1. Lo usará SP_JUSTIFY_DECISIONS.
+-- Prompts vigentes del Externado de San José (una versión activa por tipo)
 ------------------------------------------------------------------------------
--- La IA solo REDACTA: la acción, la etapa y el % ya los decidió SP_DECIDE_TRIAGE.
--- response_format guarda modelo, plantilla y esquema de salida (versionados aquí):
---   {institution_name} <- INSTITUTIONS.display_name
---   {decision}         <- fila de TRIAGE_DECISIONS (acción, reglas, cobertura, alertas)
---   {evidence}         <- fuentes con archivo y, si existe, página
--- SP_EXTRACT_DOCUMENTS ignora esta fila (solo lee ai_function = 'AI_EXTRACT').
+-- AI_EXTRACT: SP_EXTRACT_DOCUMENTS (05b) pasa response_format tal cual.
+-- AI_COMPLETE (justificacion): SP_JUSTIFY_DECISIONS (11) lee de response_format el modelo,
+--   la plantilla del prompt, el esquema de salida, el límite de palabras y las frases
+--   prohibidas. Marcadores de la plantilla:
+--     {institution_name} <- INSTITUTIONS.display_name
+--     {decision}         <- fila de TRIAGE_DECISIONS (acción, reglas, cobertura)
+--     {evidence}         <- fuentes con archivo y página
+-- La evolución de cada prompt y el motivo de cada cambio está en docs/prompt_history.md.
 MERGE INTO DOC_TYPE_CONFIG t
 USING (
+    -- formulario_socioeconomico v3 (AI_EXTRACT)
     SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
-           'justificacion' AS doc_type, 1 AS version, 'AI_COMPLETE' AS ai_function,
-           PARSE_JSON($${
-  "model": "claude-sonnet-4-5",
-  "max_words": 150,
-  "prompt": "Eres asistente del comité de becas de {institution_name}.\nRedacta la justificación de una decisión que YA fue tomada por reglas.\nNO cambies la acción, la etapa ni el porcentaje; no evalúes si la decisión es correcta.\n\nReglas de redacción:\n- Español claro, tono institucional, máximo {max_words} palabras.\n- Explica: (1) qué se decidió, (2) por qué (reglas y alertas determinantes), (3) qué falta o qué sigue.\n- Cita cada dato como [archivo, pág. N] usando SOLO las fuentes del bloque Evidencia; si la fuente no tiene página, cita [archivo]. Si un dato no tiene fuente, no lo menciones.\n- Menciona las excepciones aprobadas y su motivo.\n- Si la cobertura es provisional, dilo explícitamente.\n\nDecisión: {decision}\nEvidencia: {evidence}",
-  "output_schema": {
-    "type": "object",
+           'formulario_socioeconomico' AS doc_type, 3 AS version, 'AI_EXTRACT' AS ai_function,
+           PARSE_JSON($$
+{
+  "schema": {
     "properties": {
-      "accion":        {"type": "string"},
-      "cobertura_pct": {"type": "number", "description": "Porcentaje de la decisión; omitir si la decisión no tiene cobertura"},
-      "justificacion": {"type": "string"},
-      "citas": {
-        "type": "array",
-        "items": {
-          "type": "object",
-          "properties": {
-            "archivo": {"type": "string"},
-            "pagina":  {"type": "number", "description": "Página; omitir si la fuente no tiene página"},
-            "dato":    {"type": "string"}
+      "balance_raw": {
+        "description": "Cuadro de ingresos y egresos, fila 'Saldo (ingreso neto menos total de egresos)', tal como está escrito. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "declared_total_income_raw": {
+        "description": "Respuesta a '¿Cuál es el ingreso total mensual del grupo familiar?' tal como está escrita. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "family_net_income_raw": {
+        "description": "Cuadro de ingresos y egresos, fila 'Ingreso familiar Neto' (ingreso CON descuentos), tal como está escrito. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "family_notes": {
+        "description": "Página N: cita textual de cualquier nota sobre fallecimiento, abandono, desempleo o enfermedad. NOT_FOUND si no hay.",
+        "type": "string"
+      },
+      "form_number": {
+        "description": "Número del cuestionario en la portada, junto a 'No.'. Solo el número.",
+        "type": "string"
+      },
+      "guardian_1_employer": {
+        "description": "Sección DATOS DEL PADRE: respuesta a '¿Dónde trabaja?' tal como está escrita. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "guardian_1_employment_type": {
+        "description": "Sección DATOS DEL PADRE: formal (empleado con patrono), informal (ingresos variables o sin patrono), negocio_propio, desempleado, fallecido o NOT_FOUND.",
+        "type": "string"
+      },
+      "guardian_1_evidence": {
+        "description": "Página N: cita textual de la sección DATOS DEL PADRE sobre nombre, empleo, puesto y salario. Siempre inicia con 'Página N:'.",
+        "type": "string"
+      },
+      "guardian_1_gross_salary_raw": {
+        "description": "Sección DATOS DEL PADRE: respuesta a '¿Cuál es su salario sin descuentos?' tal como está escrita (salario BRUTO). NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "guardian_1_job_title": {
+        "description": "Sección DATOS DEL PADRE: respuesta a '¿Qué puesto desempeña?' o profesión. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "guardian_1_name": {
+        "description": "Sección titulada DATOS DEL PADRE (responsable 1): nombre y apellidos escritos. NOT_FOUND si están vacíos o solo dice 'Fallecido'.",
+        "type": "string"
+      },
+      "guardian_1_relationship": {
+        "description": "Sección DATOS DEL PADRE: parentesco con el estudiante de quien llenó la sección: padre, madre, abuelo, abuela, tio, tia, hermano, hermana, tutor u otro. Usa 'padre' si no se indica otro parentesco y hay datos. NOT_FOUND si la sección está vacía.",
+        "type": "string"
+      },
+      "guardian_1_status": {
+        "description": "Sección DATOS DEL PADRE: 'fallecido' si dice fallecido, 'ausente' si no vive con la familia o no aporta, 'presente' si hay datos, NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "guardian_2_employer": {
+        "description": "Sección DATOS DE LA MADRE: respuesta a '¿Dónde trabaja?' tal como está escrita. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "guardian_2_employment_type": {
+        "description": "Sección DATOS DE LA MADRE: formal, informal, negocio_propio, desempleado, fallecido o NOT_FOUND.",
+        "type": "string"
+      },
+      "guardian_2_evidence": {
+        "description": "Página N: cita textual de la sección DATOS DE LA MADRE sobre nombre, empleo, puesto y salario. Siempre inicia con 'Página N:'.",
+        "type": "string"
+      },
+      "guardian_2_gross_salary_raw": {
+        "description": "Sección DATOS DE LA MADRE: respuesta a '¿Cuál es su salario sin descuentos?' tal como está escrita (salario BRUTO). NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "guardian_2_job_title": {
+        "description": "Sección DATOS DE LA MADRE: respuesta a '¿Qué puesto desempeña?' o profesión. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "guardian_2_name": {
+        "description": "Sección titulada DATOS DE LA MADRE (responsable 2): nombre y apellidos escritos. NOT_FOUND si están vacíos o solo dice 'Fallecida'.",
+        "type": "string"
+      },
+      "guardian_2_relationship": {
+        "description": "Sección DATOS DE LA MADRE: parentesco con el estudiante de quien llenó la sección: madre, padre, abuela, abuelo, tia, tio, hermana, hermano, tutor u otro. Usa 'madre' si no se indica otro parentesco y hay datos. NOT_FOUND si la sección está vacía.",
+        "type": "string"
+      },
+      "guardian_2_status": {
+        "description": "Sección DATOS DE LA MADRE: 'fallecido' si dice fallecida, 'ausente' si no vive con la familia o no aporta, 'presente' si hay datos, NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "income_table_evidence": {
+        "description": "Página N: cita textual de las filas 'Ingreso familiar Neto', 'Total, de egresos' y 'Saldo' del cuadro de ingresos y egresos.",
+        "type": "string"
+      },
+      "is_new_student": {
+        "description": "SI si en la portada aparece 'Nuevo ingreso'; de lo contrario NO.",
+        "type": "string"
+      },
+      "prior_grades": {
+        "column_ordering": [
+          "student_name",
+          "grade_prior_year"
+        ],
+        "description": "Tabla de DATOS DEL ESTUDIANTE con la columna 'Grado que cursó en el año ...' (año anterior al ciclo). Solo se usa para verificar que la boleta adjunta corresponda.",
+        "properties": {
+          "grade_prior_year": {
+            "description": "Grado que cursó el año anterior al ciclo",
+            "type": "array"
           },
-          "required": ["archivo", "dato"]
-        }
+          "student_name": {
+            "description": "Nombre del estudiante",
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "receives_remittance": {
+        "description": "Respuesta a '¿Envían alguna ayuda a su familia?' (familiar en el extranjero): SI, NO o NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "remittance_amount_raw": {
+        "description": "Respuesta a '¿con cuánto ayudan mensualmente?' tal como está escrita. NOT_FOUND si está vacía o solo tiene puntos.",
+        "type": "string"
+      },
+      "remittance_evidence": {
+        "description": "Página N: cita textual de las preguntas sobre familiar en Estados Unidos y ayuda mensual.",
+        "type": "string"
+      },
+      "remittance_relationship": {
+        "description": "Respuesta a '¿Qué parentesco tiene?' del familiar en el extranjero. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "scholarship_year": {
+        "description": "Año del cuestionario en la portada (ciclo al que aplican), 4 dígitos.",
+        "type": "string"
+      },
+      "sibling_contributions": {
+        "column_ordering": [
+          "contributor_name",
+          "workplace",
+          "contribution_raw"
+        ],
+        "description": "Final de la sección DATOS DE LA FAMILIA: respuesta a 'Si alguno de sus hermanos o hermanas trabajan, mencione dónde y el aporte económico que dan a la familia'. Una fila por hermano que aporta. Vacío si no hay respuesta.",
+        "properties": {
+          "contribution_raw": {
+            "description": "Aporte económico mensual tal como está escrito",
+            "type": "array"
+          },
+          "contributor_name": {
+            "description": "Nombre o parentesco del hermano/hermana que aporta",
+            "type": "array"
+          },
+          "workplace": {
+            "description": "Dónde trabaja",
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "sibling_contributions_evidence": {
+        "description": "Página N: cita textual de la respuesta sobre hermanos que trabajan. NOT_FOUND si está vacía.",
+        "type": "string"
+      },
+      "students": {
+        "column_ordering": [
+          "student_name",
+          "grade_next_year",
+          "current_fee_raw"
+        ],
+        "description": "PRIMERA tabla de estudiantes, con columnas 'Nombres', 'Grado que cursará en ...' (año del ciclo) y 'Cuota actual'. Solo filas con nombre o grado. NO uses la tabla 'Grado que cursó en el año ...' (año anterior al ciclo).",
+        "properties": {
+          "current_fee_raw": {
+            "description": "Cuota actual tal como está escrita",
+            "type": "array"
+          },
+          "grade_next_year": {
+            "description": "Grado que cursará en el año del ciclo (columna 'Grado que cursará en ...'), tal como está escrito",
+            "type": "array"
+          },
+          "student_name": {
+            "description": "Nombre del estudiante",
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "students_evidence": {
+        "description": "Página N: cita de las filas de la tabla 'Grado que cursará en ...' (año del ciclo).",
+        "type": "string"
+      },
+      "submission_deadline": {
+        "description": "Fecha límite de entrega de la portada en formato YYYY-MM-DD. NOT_FOUND si no aparece.",
+        "type": "string"
+      },
+      "total_expenses_raw": {
+        "description": "Cuadro de ingresos y egresos, fila 'Total, de egresos', tal como está escrito. NOT_FOUND si está vacía.",
+        "type": "string"
       }
     },
-    "required": ["accion", "justificacion", "citas"]
+    "type": "object"
   }
-}$$) AS response_format,
-           'v1: justificación con citas; la IA no decide. Controles en SQL: acción y % deben coincidir.' AS notes
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
+}
+$$) AS response_format,
+           PARSE_JSON($$
+{
+  "family_and_siblings": 7,
+  "guardian_1": 5,
+  "guardian_2": 6,
+  "prior_grades": 4,
+  "remittances_and_income_table": 8,
+  "students": 3
+}
+$$) AS page_hints,
+           'Formulario socioeconómico (8 págs.): estudiantes, responsables, ingresos y egresos, aportes de hermanos y remesas. Sin años fijos en el texto.' AS notes,
+           'NEW_ONLY' AS reextract_scope
+    UNION ALL
+    -- constancia_ingresos v1 (AI_EXTRACT)
+    SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
+           'constancia_ingresos' AS doc_type, 1 AS version, 'AI_EXTRACT' AS ai_function,
+           PARSE_JSON($$
+{
+  "schema": {
+    "properties": {
+      "employee_gender_hint": {
+        "description": "'masculino' si dice Señor/Licenciado/el, 'femenino' si dice Señora/Licenciada/la, NOT_FOUND si no se distingue.",
+        "type": "string"
+      },
+      "employee_name": {
+        "description": "Nombre de la persona a quien se refiere la constancia. NOT_FOUND si está tachado o en blanco.",
+        "type": "string"
+      },
+      "employer": {
+        "description": "Nombre de la empresa o institución que emite la constancia.",
+        "type": "string"
+      },
+      "employment_start": {
+        "description": "Fecha desde la que trabaja, YYYY-MM-DD si es posible. NOT_FOUND si no aparece.",
+        "type": "string"
+      },
+      "gross_salary_raw": {
+        "description": "Salario o ingreso mensual ANTES de descuentos (sueldo base, ingreso mensual o total de ingreso promedio), tal como está escrito.",
+        "type": "string"
+      },
+      "job_title": {
+        "description": "Cargo que desempeña.",
+        "type": "string"
+      },
+      "net_salary_evidence": {
+        "description": "Página N: cita textual de la línea del salario líquido y de la línea del bruto.",
+        "type": "string"
+      },
+      "net_salary_raw": {
+        "description": "Salario LÍQUIDO después de descuentos: la línea 'Total a pagar', 'Líquido a recibir' o equivalente, tal como está escrita. NOT_FOUND si la constancia no la indica. NO es el salario bruto.",
+        "type": "string"
+      },
+      "total_deductions_raw": {
+        "description": "Total de descuentos (ISSS, AFP, renta, préstamos), tal como está escrito. NOT_FOUND si no aparece.",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  }
+}
+$$) AS response_format,
+           PARSE_JSON($$
+{
+  "all": 1
+}
+$$) AS page_hints,
+           'Constancia de ingresos: el verificado usa el salario líquido. Si falta, se marca para revisión.' AS notes,
+           'NEW_ONLY' AS reextract_scope
+    UNION ALL
+    -- boleta_notas v1 (AI_EXTRACT)
+    SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
+           'boleta_notas' AS doc_type, 1 AS version, 'AI_EXTRACT' AS ai_function,
+           PARSE_JSON($$
+{
+  "schema": {
+    "properties": {
+      "grade_section": {
+        "description": "Grado y sección que aparece en la boleta (por ejemplo '9M'), tal como está escrito.",
+        "type": "string"
+      },
+      "grades": {
+        "column_ordering": [
+          "subject_name",
+          "term_1",
+          "term_2",
+          "term_3",
+          "final_grade"
+        ],
+        "description": "Tabla de calificaciones: una fila por asignatura con las notas de cada trimestre y la nota final.",
+        "properties": {
+          "final_grade": {
+            "description": "Nota final (N.F.)",
+            "type": "array"
+          },
+          "subject_name": {
+            "description": "Nombre completo de la asignatura, incluido su código si aparece (por ejemplo 'CV Ciudadanía y Valores')",
+            "type": "array"
+          },
+          "term_1": {
+            "description": "Nota del trimestre I",
+            "type": "array"
+          },
+          "term_2": {
+            "description": "Nota del trimestre II",
+            "type": "array"
+          },
+          "term_3": {
+            "description": "Nota del trimestre III",
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "grades_evidence": {
+        "description": "Página N: cita del encabezado de la boleta (nombre, grado y año).",
+        "type": "string"
+      },
+      "school_name": {
+        "description": "Nombre del centro educativo que emite la boleta.",
+        "type": "string"
+      },
+      "school_year": {
+        "description": "Año lectivo de la boleta, 4 dígitos. NOT_FOUND si no aparece.",
+        "type": "string"
+      },
+      "student_name": {
+        "description": "Nombre del estudiante en la boleta. NOT_FOUND si no aparece.",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  }
+}
+$$) AS response_format,
+           PARSE_JSON($$
+{
+  "all": 1
+}
+$$) AS page_hints,
+           'Boleta de notas: materias canónicas vía SUBJECT_MAPPING; grado y año se comparan con el formulario.' AS notes,
+           'NEW_ONLY' AS reextract_scope
+    UNION ALL
+    -- recibo_servicio v1 (AI_EXTRACT)
+    SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
+           'recibo_servicio' AS doc_type, 1 AS version, 'AI_EXTRACT' AS ai_function,
+           PARSE_JSON($$
+{
+  "schema": {
+    "properties": {
+      "account_holder": {
+        "description": "Nombre del titular del servicio. NOT_FOUND si no aparece.",
+        "type": "string"
+      },
+      "amount_due_raw": {
+        "description": "Total a pagar del periodo, tal como está escrito. NO el saldo anterior ni la mora.",
+        "type": "string"
+      },
+      "amount_evidence": {
+        "description": "Página N: cita textual de la línea del total a pagar.",
+        "type": "string"
+      },
+      "billing_period": {
+        "description": "Mes o periodo facturado, tal como aparece.",
+        "type": "string"
+      },
+      "provider": {
+        "description": "Empresa que emite el recibo.",
+        "type": "string"
+      },
+      "service_address": {
+        "description": "Dirección del servicio tal como aparece.",
+        "type": "string"
+      },
+      "service_type": {
+        "description": "Tipo de servicio: luz, agua, internet, telefono u otro.",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  }
+}
+$$) AS response_format,
+           PARSE_JSON($$
+{
+  "all": 1
+}
+$$) AS page_hints,
+           'Recibos: prueban la entrega de los servicios obligatorios (REQUIRED_UTILITY_SERVICES); el monto es informativo.' AS notes,
+           'NEW_ONLY' AS reextract_scope
+    UNION ALL
+    -- informe_visita v1 (AI_EXTRACT)
+    SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
+           'informe_visita' AS doc_type, 1 AS version, 'AI_EXTRACT' AS ai_function,
+           PARSE_JSON($$
+{
+  "schema": {
+    "properties": {
+      "basic_services": {
+        "description": "Servicios básicos marcados (agua, luz, sanitario, tren de aseo, internet...), separados por coma.",
+        "type": "string"
+      },
+      "evaluator": {
+        "description": "Nombre de la persona que realizó la visita o evaluación (sección final). NOT_FOUND si no aparece.",
+        "type": "string"
+      },
+      "evaluator_consistency": {
+        "description": "Consistencia del nivel de vida con los ingresos declarados según el evaluador: Alta, Media o Baja.",
+        "type": "string"
+      },
+      "evaluator_notes": {
+        "description": "Página N: cita textual de las observaciones o conclusión del evaluador.",
+        "type": "string"
+      },
+      "expenses": {
+        "column_ordering": [
+          "concept",
+          "amount_raw"
+        ],
+        "description": "Tabla de gastos del mes: una fila por concepto que tenga un monto escrito mayor que cero. Omite filas vacías o en cero. NO incluyas filas de total.",
+        "properties": {
+          "amount_raw": {
+            "description": "Monto mensual tal como está escrito",
+            "type": "array"
+          },
+          "concept": {
+            "description": "Concepto del gasto",
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "expenses_evidence": {
+        "description": "Página N: cita de la tabla de gastos del mes.",
+        "type": "string"
+      },
+      "guardian_1_employment_type": {
+        "description": "Tabla de situación laboral, fila del papá o responsable 1: formal, informal, negocio_propio, desempleado o NOT_FOUND.",
+        "type": "string"
+      },
+      "guardian_1_net_income_raw": {
+        "description": "Tabla de situación laboral, fila del papá o responsable 1: ingreso mensual líquido tal como está escrito. NOT_FOUND si está vacío.",
+        "type": "string"
+      },
+      "guardian_2_employment_type": {
+        "description": "Tabla de situación laboral, fila de la mamá o responsable 2: formal, informal, negocio_propio, desempleado o NOT_FOUND.",
+        "type": "string"
+      },
+      "guardian_2_net_income_raw": {
+        "description": "Tabla de situación laboral, fila de la mamá o responsable 2: ingreso mensual líquido tal como está escrito. NOT_FOUND si está vacío.",
+        "type": "string"
+      },
+      "habitability": {
+        "description": "Condición de habitabilidad marcada: Buena, Regular, Hacinamiento o Riesgo. NOT_FOUND si no hay marca.",
+        "type": "string"
+      },
+      "has_debts": {
+        "description": "Respuesta sobre préstamos o deudas: SI, NO o NOT_FOUND.",
+        "type": "string"
+      },
+      "household_evidence": {
+        "description": "Página N: cita de las filas de la tabla de personas que viven en la vivienda.",
+        "type": "string"
+      },
+      "household_members": {
+        "description": "Cantidad de personas con nombre en la tabla de personas que viven en la vivienda. Solo el número.",
+        "type": "string"
+      },
+      "housing_evidence": {
+        "description": "Página N: cita de la sección de vivienda (tenencia, habitaciones, servicios y habitabilidad).",
+        "type": "string"
+      },
+      "housing_tenure": {
+        "description": "Tenencia de la vivienda marcada: Propia, Alquilada, Prestada u Otra.",
+        "type": "string"
+      },
+      "income_evidence": {
+        "description": "Página N: cita textual de la tabla de situación laboral (ocupación, tipo de empleo e ingreso líquido).",
+        "type": "string"
+      },
+      "income_stability": {
+        "description": "Estabilidad de los ingresos según el evaluador: Estable, Variable o Muy variable.",
+        "type": "string"
+      },
+      "visit_date": {
+        "description": "Fecha en que se realizó la visita (sección final o portada), formato YYYY-MM-DD. NOT_FOUND si no aparece.",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  }
+}
+$$) AS response_format,
+           PARSE_JSON($$
+{
+  "employment": 3,
+  "evaluator": 8,
+  "expenses": 4,
+  "household": 2,
+  "housing": 5,
+  "vulnerability": 6
+}
+$$) AS page_hints,
+           'Informe de visita domiciliar; los gastos se extraen como tabla y la suma la hace SQL.' AS notes,
+           'NEW_ONLY' AS reextract_scope
+    UNION ALL
+    -- justificacion v11 (AI_COMPLETE)
+    SELECT 'EXTERNADO_SJ' AS institution_id, 'EXTERNADO_SJ_FORM' AS form_template_id,
+           'justificacion' AS doc_type, 11 AS version, 'AI_COMPLETE' AS ai_function,
+           PARSE_JSON($$
+{
+  "forbidden_phrases": [
+    "se asigna",
+    "se otorga",
+    "se aprueba",
+    "cobertura final",
+    "es final"
+  ],
+  "max_words": 200,
+  "model": "claude-sonnet-4-5",
+  "no_coverage_phrases": [
+    "cobertura sugerida",
+    "cobertura provisional"
+  ],
+  "output_schema": {
+    "properties": {
+      "accion": {
+        "type": "string"
+      },
+      "citas": {
+        "items": {
+          "properties": {
+            "archivo": {
+              "type": "string"
+            },
+            "dato": {
+              "type": "string"
+            },
+            "pagina": {
+              "description": "Página; omitir si la fuente no tiene página",
+              "type": "number"
+            }
+          },
+          "required": [
+            "archivo",
+            "dato"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "cobertura_pct": {
+        "description": "cobertura_pct de la decisión; -1 si la decisión no tiene cobertura",
+        "type": "number"
+      },
+      "justificacion": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "accion",
+      "cobertura_pct",
+      "justificacion",
+      "citas"
+    ],
+    "type": "object"
+  },
+  "prompt": "Eres asistente del comité de becas de {institution_name}.\nRedacta la justificación de una SUGERENCIA para el comité, calculada por reglas. No es una decisión final: usa lenguaje de sugerencia (\"se sugiere\", \"se recomienda\") y nunca digas que la beca se asignó o aprobó.\nNO cambies la acción, la etapa ni el porcentaje; no evalúes si la decisión es correcta.\n\nReglas de redacción:\n- Español claro, tono institucional, máximo {max_words} palabras.\n- Empieza describiendo la acción sugerida.\n- NO enumeres las alertas abiertas: el sistema agrega al final un párrafo con todas ellas. Si hay alertas, basta con decir que el comité debe revisarlas.\n- Escribe alrededor de {target_words} palabras. Límite estricto: {max_words} palabras. Cuenta las palabras antes de responder; si pasas el límite, resume (un texto más largo se rechaza).\n- Explica: (1) qué se sugiere, (2) por qué (reglas y alertas determinantes), (3) qué sigue para el comité.\n- Cita cada dato como [archivo, pág. N] usando SOLO las fuentes del bloque Evidencia; si la fuente no tiene página, cita [archivo]. Si un dato no tiene fuente, no lo menciones.\n- Menciona las excepciones aprobadas y su motivo.\n- Explica el ingreso verificado con su desglose (ingreso_verificado.desglose): cada fuente, su monto y si viene de constancia o es declarado, citando el archivo y la página de esa fuente.\n- La cobertura ya está calculada: explícala usando ÚNICAMENTE los valores de calculo_cobertura (verified_income, declared_expenses, balance, reserve, surplus, total_monthly_fees, needed_pct), copiados tal cual. No recalcules nada ni uses otros montos (por ejemplo, los egresos o ingresos del informe de visita) para el saldo; esos datos solo se mencionan como hallazgos o alertas.\n- Explica la cobertura con calculo_cobertura: saldo = ingreso verificado - egresos; si el saldo menos la reserva no es positivo, la familia necesita el 100 % y se sugiere el nivel máximo.\n- Si cobertura_pct es nulo, la acción NO sugiere ningún porcentaje: no hables de cobertura sugerida ni provisional. Puedes mencionar la necesidad calculada (needed_pct) solo como dato para el comité.\n- Si la cobertura es provisional, dilo explícitamente. Si cobertura_final es verdadera, escribe \"cobertura sugerida (definitiva, sujeta a aprobación del comité)\"; nunca digas que la cobertura o la beca \"se asigna\", \"se otorga\" o \"es final\".\n- No incluyas códigos internos ni identificadores técnicos (task_id, hashes); nombra las alertas por su descripción.\n- En el campo cobertura_pct devuelve exactamente el valor cobertura_pct de la decisión; si es nulo, devuelve -1.\n\nDecisión: {decision}\nEvidencia: {evidence}",
+  "target_words": 130
+}
+$$) AS response_format,
+           NULL AS page_hints,
+           'Justificación (AI_COMPLETE): la IA solo redacta; acción, etapa y cobertura vienen de SP_DECIDE_TRIAGE. Controles en SP_JUSTIFY_DECISIONS.' AS notes,
+           'NEW_ONLY' AS reextract_scope
+) s ON t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
 WHEN MATCHED THEN UPDATE SET
-    form_template_id = s.form_template_id, ai_function = s.ai_function,
-    response_format = s.response_format, notes = s.notes
+    form_template_id = s.form_template_id, active = TRUE, ai_function = s.ai_function,
+    response_format = s.response_format, page_hints = s.page_hints, notes = s.notes,
+    reextract_scope = s.reextract_scope
 WHEN NOT MATCHED THEN INSERT
     (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
+     response_format, page_hints, notes, reextract_scope)
     VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
+            s.response_format, s.page_hints, s.notes, s.reextract_scope);
 
--- Versión 2 de la justificación (2026-12-24): misma plantilla + instrucciones para
--- explicar la composición del ingreso verificado y el cálculo de la cobertura.
--- Motivo: en la prueba de APP_023 (v1) el texto atribuyó $666.90 a la constancia y a la
--- pág. 6 (madre declara $400), cuando son $366.90 de constancia + $300 declarados (pág. 5).
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 2 AS version, ai_function,
-           OBJECT_INSERT(response_format, 'prompt',
-               REPLACE(response_format:prompt::STRING,
-                   '- Si la cobertura es provisional, dilo explícitamente.',
-                   '- Explica el ingreso verificado con su desglose (ingreso_verificado.desglose): cada fuente, su monto y si viene de constancia o es declarado, citando el archivo y la página de esa fuente.\n- Explica la cobertura con calculo_cobertura: saldo = ingreso verificado - egresos; si el saldo menos la reserva no es positivo, la familia necesita el 100 % y se asigna el nivel máximo.\n- Si la cobertura es provisional, dilo explícitamente.'),
-               TRUE) AS response_format,
-           'v2: + desglose del ingreso verificado y explicación del cálculo de cobertura.' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 1
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 3 de la justificación (2026-12-24): cobertura_pct OBLIGATORIA; -1 si la
--- decisión no tiene cobertura. Motivo: en la prueba de APP_023 (v2) el modelo omitió el
--- campo opcional y el control de % la rechazó aunque el texto decía 80 %.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 3 AS version, ai_function,
-           OBJECT_INSERT(
-               OBJECT_INSERT(response_format, 'prompt',
-                   REPLACE(response_format:prompt::STRING,
-                       '- Si la cobertura es provisional, dilo explícitamente.',
-                       '- Si la cobertura es provisional, dilo explícitamente.\n- En el campo cobertura_pct devuelve exactamente el valor cobertura_pct de la decisión; si es nulo, devuelve -1.'),
-                   TRUE),
-               'output_schema',
-               OBJECT_INSERT(
-                   OBJECT_INSERT(response_format:output_schema, 'required',
-                                 ARRAY_CONSTRUCT('accion', 'cobertura_pct', 'justificacion', 'citas'), TRUE),
-                   'properties',
-                   OBJECT_INSERT(response_format:output_schema:properties, 'cobertura_pct',
-                                 PARSE_JSON('{"type": "number", "description": "cobertura_pct de la decisión; -1 si la decisión no tiene cobertura"}'),
-                                 TRUE),
-                   TRUE),
-               TRUE) AS response_format,
-           'v3: v2 + cobertura_pct obligatoria (-1 = sin cobertura).' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 2
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 4 de la justificación (2026-12-26):
---   * ai_actions: acciones que se justifican con AI_COMPLETE. Las demás usan la plantilla
---     SQL (sin IA, sin costo) con la frase de templates.<acción>.
---   * El texto es una SUGERENCIA para el comité, no una decisión; máximo 200 palabras.
---   * Empieza por la acción sugerida y menciona todas las alertas abiertas.
--- (Desde v5, ai_actions y templates se configuran en TRIAGE_ACTIONS, en 07.)
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 4 AS version, ai_function,
-           OBJECT_INSERT(OBJECT_INSERT(OBJECT_INSERT(OBJECT_INSERT(response_format,
-               'max_words', 200, TRUE),
-               'ai_actions', ARRAY_CONSTRUCT('ESCALATE_INCOME_LIMIT', 'ESCALATE_INTERVIEW',
-                                             'NOT_ELIGIBLE', 'SUGGEST_SCHOLARSHIP'), TRUE),
-               'templates', PARSE_JSON('{
-                   "WAIT_INTERVIEW":         "requisitos completos; en espera de la entrevista",
-                   "WAIT_HOME_VISIT":        "entrevista completa; en espera de la visita domiciliar",
-                   "REQUEST_DOC_CORRECTION": "se solicita corregir documentación",
-                   "QUARANTINE_INCOMPLETE":  "documentación incompleta después de la entrevista",
-                   "WAIT_COMMITTEE":         "en revisión del comité",
-                   "COMMITTEE_REJECTED":     "rechazada por el comité"}'), TRUE),
-               'prompt',
-               REPLACE(REPLACE(response_format:prompt::STRING,
-                   'Redacta la justificación de una decisión que YA fue tomada por reglas.',
-                   'Redacta la justificación de una SUGERENCIA para el comité, calculada por reglas. No es una decisión final: usa lenguaje de sugerencia ("se sugiere", "se recomienda") y nunca digas que la beca se asignó o aprobó.'),
-                   '- Explica: (1) qué se decidió,',
-                   '- Empieza describiendo la acción sugerida.\n- Menciona todas las alertas abiertas.\n- Explica: (1) qué se sugiere,'),
-               TRUE) AS response_format,
-           'v4: plantilla SQL para acciones intermedias; IA solo en ai_actions; tono de sugerencia; 200 palabras.' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 3
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 5 de la justificación (2026-12-26): igual a v4 SIN ai_actions ni templates.
--- Qué acciones usan IA y la frase de cada plantilla ahora viven en TRIAGE_ACTIONS (07).
--- No re-redacta nada: solo cambia de dónde se lee la configuración.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 5 AS version, ai_function,
-           OBJECT_DELETE(response_format, 'ai_actions', 'templates') AS response_format,
-           'v5: v4 sin ai_actions/templates (pasan a TRIAGE_ACTIONS).' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 4
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 6 de la justificación (2026-12-26): refuerza el largo y las prioridades.
--- Motivo: APP_133 (v4) tuvo 231 palabras (límite 200) y dijo "cuatro alertas altas" (eran 3 + 1 baja).
--- SP_JUSTIFY_DECISIONS rechaza textos con más de max_words palabras.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 6 AS version, ai_function,
-           OBJECT_INSERT(response_format, 'prompt',
-               REPLACE(response_format:prompt::STRING,
-                   '- Menciona todas las alertas abiertas.',
-                   '- Menciona todas las alertas abiertas, agrupadas por la prioridad que trae cada una (ALTA, MEDIA, BAJA); no cambies su prioridad ni su número.\n- Límite estricto: {max_words} palabras. Cuenta las palabras antes de responder; si pasas el límite, resume (un texto más largo se rechaza).'),
-               TRUE) AS response_format,
-           'v6: v5 + límite estricto de palabras y alertas agrupadas por su prioridad.' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 5
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 7 de la justificación (2026-12-26): la cobertura se explica SOLO con calculo_cobertura.
--- Motivo: en APP_023 (v6) el texto calculó el saldo con los egresos del informe de visita
--- ($493.97) en vez de los declarados ($639.00) y dio una explicación que no corresponde al 80 %.
--- Los datos de la visita y sus alertas se mencionan como hallazgos, nunca para recalcular.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 7 AS version, ai_function,
-           OBJECT_INSERT(response_format, 'prompt',
-               REPLACE(response_format:prompt::STRING,
-                   '- Explica la cobertura con calculo_cobertura:',
-                   '- La cobertura ya está calculada: explícala usando ÚNICAMENTE los valores de calculo_cobertura (verified_income, declared_expenses, balance, reserve, surplus, total_monthly_fees, needed_pct), copiados tal cual. No recalcules nada ni uses otros montos (por ejemplo, los egresos o ingresos del informe de visita) para el saldo; esos datos solo se mencionan como hallazgos o alertas.\n- Explica la cobertura con calculo_cobertura:'),
-               TRUE) AS response_format,
-           'v7: v6 + cobertura explicada solo con calculo_cobertura (sin recalcular con datos de la visita).' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 6
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 8 de la justificación (2026-12-26): tono de sugerencia también en la etapa final.
--- Motivo: en APP_023 (v7) el texto dijo "se asigna el nivel máximo" y "Esta es una cobertura
--- final", que suena a decisión tomada. cobertura_final = TRUE solo significa que ya no es
--- provisional (completó las 3 etapas); la decisión es del comité.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 8 AS version, ai_function,
-           -- forbidden_phrases: SP_JUSTIFY_DECISIONS rechaza el texto si contiene alguna.
-           OBJECT_INSERT(OBJECT_INSERT(response_format, 'forbidden_phrases',
-               ARRAY_CONSTRUCT('se asigna', 'se otorga', 'se aprueba', 'cobertura final', 'es final'), TRUE),
-               'prompt',
-               REPLACE(response_format:prompt::STRING,
-                   '- Si la cobertura es provisional, dilo explícitamente.',
-                   '- Si la cobertura es provisional, dilo explícitamente. Si cobertura_final es verdadera, escribe "cobertura sugerida (definitiva, sujeta a aprobación del comité)"; nunca digas que la cobertura o la beca "se asigna", "se otorga" o "es final".\n- No incluyas códigos internos ni identificadores técnicos (task_id, hashes); nombra las alertas por su descripción.'),
-               TRUE) AS response_format,
-           'v8: v7 + tono de sugerencia en la etapa final y sin códigos internos.' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 7
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 9 de la justificación (2026-12-26):
---   * Quita "se asigna el nivel máximo" de la instrucción de cobertura (venía de v2 y el
---     modelo la copiaba): ahora dice "se sugiere el nivel máximo".
---   * Meta de 170 palabras (target_words); el control sigue rechazando más de max_words (200).
--- Motivo: en APP_023 (v8) dos respuestas se rechazaron por "se asigna" y por 201 palabras.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 9 AS version, ai_function,
-           OBJECT_INSERT(OBJECT_INSERT(response_format, 'target_words', 170, TRUE), 'prompt',
-               REPLACE(REPLACE(response_format:prompt::STRING,
-                   'la familia necesita el 100 % y se asigna el nivel máximo.',
-                   'la familia necesita el 100 % y se sugiere el nivel máximo.'),
-                   '- Límite estricto: {max_words} palabras.',
-                   '- Escribe alrededor de {target_words} palabras. Límite estricto: {max_words} palabras.'),
-               TRUE) AS response_format,
-           'v9: v8 sin "se asigna" en la instrucción de cobertura y meta de 170 palabras.' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 8
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 10 de la justificación (2026-12-26): las alertas las escribe SQL, no la IA.
--- Motivo: con v8/v9 el texto de APP_023 se pasó de 200 palabras 3 veces (201, 201, 217);
--- el párrafo de alertas ocupaba ~60 palabras. SP_JUSTIFY_DECISIONS agrega alerts_text al
--- final, así que la IA solo redacta sugerencia, ingreso y cobertura (meta 130 palabras).
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 10 AS version, ai_function,
-           OBJECT_INSERT(OBJECT_INSERT(response_format, 'target_words', 130, TRUE), 'prompt',
-               REPLACE(REPLACE(response_format:prompt::STRING,
-                   '- Menciona todas las alertas abiertas, agrupadas por la prioridad que trae cada una (ALTA, MEDIA, BAJA); no cambies su prioridad ni su número.',
-                   '- NO enumeres las alertas abiertas: el sistema agrega al final un párrafo con todas ellas. Si hay alertas, basta con decir que el comité debe revisarlas.'),
-                   '(3) qué falta o qué sigue.',
-                   '(3) qué sigue para el comité.'),
-               TRUE) AS response_format,
-           'v10: v9 sin párrafo de alertas (lo arma SQL) y meta de 130 palabras.' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 9
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-
--- Versión 11 de la justificación (2026-12-26): acciones sin cobertura.
--- Motivo: en APP_133 (ESCALATE_INCOME_LIMIT, coverage_pct vacío) el texto dijo "Esta es una
--- cobertura provisional". Sin cobertura no hay % sugerido; el 100 % es solo la necesidad calculada.
--- no_coverage_phrases: SP_JUSTIFY_DECISIONS las rechaza cuando coverage_pct es NULL.
-MERGE INTO DOC_TYPE_CONFIG t
-USING (
-    SELECT institution_id, form_template_id, doc_type, 11 AS version, ai_function,
-           OBJECT_INSERT(OBJECT_INSERT(response_format, 'no_coverage_phrases',
-               ARRAY_CONSTRUCT('cobertura sugerida', 'cobertura provisional'), TRUE), 'prompt',
-               REPLACE(response_format:prompt::STRING,
-                   '- Si la cobertura es provisional, dilo explícitamente.',
-                   '- Si cobertura_pct es nulo, la acción NO sugiere ningún porcentaje: no hables de cobertura sugerida ni provisional. Puedes mencionar la necesidad calculada (needed_pct) solo como dato para el comité.\n- Si la cobertura es provisional, dilo explícitamente.'),
-               TRUE) AS response_format,
-           'v11: v10 + acciones sin cobertura no hablan de cobertura sugerida ni provisional.' AS notes
-    FROM DOC_TYPE_CONFIG
-    WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion' AND version = 10
-) s
-ON  t.institution_id = s.institution_id AND t.doc_type = s.doc_type AND t.version = s.version
-WHEN MATCHED THEN UPDATE SET response_format = s.response_format, notes = s.notes
-WHEN NOT MATCHED THEN INSERT
-    (institution_id, form_template_id, doc_type, version, active, ai_function,
-     response_format, notes, reextract_scope)
-    VALUES (s.institution_id, s.form_template_id, s.doc_type, s.version, TRUE, s.ai_function,
-            s.response_format, s.notes, 'NEW_ONLY');
-
-UPDATE DOC_TYPE_CONFIG SET active = (version = 11)
-WHERE institution_id = 'EXTERNADO_SJ' AND doc_type = 'justificacion';
+-- Versiones anteriores (si existen) quedan como historial, inactivas.
+UPDATE DOC_TYPE_CONFIG SET active = FALSE
+WHERE institution_id = 'EXTERNADO_SJ' AND active
+  AND NOT ((doc_type = 'formulario_socioeconomico' AND version = 3) OR
+          (doc_type = 'constancia_ingresos' AND version = 1) OR
+          (doc_type = 'boleta_notas' AND version = 1) OR
+          (doc_type = 'recibo_servicio' AND version = 1) OR
+          (doc_type = 'informe_visita' AND version = 1) OR
+          (doc_type = 'justificacion' AND version = 11));
 
 ------------------------------------------------------------------------------
 -- Validación: exactamente UNA versión activa por institución y tipo (espera 0 filas).

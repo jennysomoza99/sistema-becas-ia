@@ -31,9 +31,6 @@ CREATE TABLE IF NOT EXISTS ALERT_TYPES (
     manual      BOOLEAN DEFAULT FALSE,
     blocks_stage INT               -- etapa que no se puede superar mientras esté PENDING (NULL = informa)
 );
--- Sin DEFAULT: con IF NOT EXISTS + DEFAULT, Snowflake falla si la columna ya existe.
-ALTER TABLE ALERT_TYPES ADD COLUMN IF NOT EXISTS manual BOOLEAN;
-ALTER TABLE ALERT_TYPES ADD COLUMN IF NOT EXISTS blocks_stage INT;
 
 MERGE INTO ALERT_TYPES t
 USING (

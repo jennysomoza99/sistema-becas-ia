@@ -309,7 +309,7 @@ BEGIN
        OR NULLIF(TRIM(f.r:students:grade_next_year[n.index]::STRING), '') IS NOT NULL;
     v_students := SQLROWCOUNT;
 
-    -- Fuentes de ingreso DECLARADAS del hogar (formulario v2):
+    -- Fuentes de ingreso DECLARADAS del hogar (formulario):
     -- responsables 1 y 2 (págs. 5-6), aportes de hermanos (pág. 7) y remesas (pág. 8).
     DELETE FROM DECLARED_INCOME;
     INSERT INTO DECLARED_INCOME

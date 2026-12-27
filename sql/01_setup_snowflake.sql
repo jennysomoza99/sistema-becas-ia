@@ -241,7 +241,6 @@ CREATE TABLE IF NOT EXISTS TRIAGE_DECISIONS (
   justification_source VARCHAR(10),          -- TEMPLATE (SQL, sin IA) | AI (AI_COMPLETE)
   decided_at         TIMESTAMP_LTZ
 );
-ALTER TABLE TRIAGE_DECISIONS ADD COLUMN IF NOT EXISTS justification_source VARCHAR(10);
 
 -- Bitácora de acciones del agente.
 CREATE TABLE IF NOT EXISTS AGENT_ACTION_LOG (

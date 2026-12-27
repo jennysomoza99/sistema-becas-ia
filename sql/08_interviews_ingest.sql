@@ -56,15 +56,13 @@ CREATE TABLE IF NOT EXISTS RAW_INTERVIEW_RESPONSES (
 );
 
 ------------------------------------------------------------------------------
--- 3. Columnas adicionales de PARENT_INTERVIEWS (tabla limpia, creada en 01)
-------------------------------------------------------------------------------
 ALTER TABLE PARENT_INTERVIEWS ADD COLUMN IF NOT EXISTS interviewer_email        VARCHAR(200);
 ALTER TABLE PARENT_INTERVIEWS ADD COLUMN IF NOT EXISTS confirmed_family_income NUMBER(10,2);
 ALTER TABLE PARENT_INTERVIEWS ADD COLUMN IF NOT EXISTS family_situation_matches  BOOLEAN;
 ALTER TABLE PARENT_INTERVIEWS ADD COLUMN IF NOT EXISTS source_file               STRING;
 
 ------------------------------------------------------------------------------
--- 4. Ingesta del CSV (sin IA)
+-- 3. Ingesta del CSV (sin IA)
 ------------------------------------------------------------------------------
 -- COPY INTO recuerda qué archivos ya cargó: volver a llamarlo no duplica.
 -- Si exportas la hoja otra vez, súbela con otro nombre (p. ej. entrevistas_2026-12-24.csv);
@@ -112,7 +110,7 @@ END;
 $$;
 
 ------------------------------------------------------------------------------
--- 5. Vista de staging: normaliza las respuestas (la usa SP_LOAD_TABLES)
+-- 4. Vista de staging: normaliza las respuestas (la usa SP_LOAD_TABLES)
 ------------------------------------------------------------------------------
 -- Sí/Si/SI -> TRUE, No -> FALSE, No aplica -> NULL. Fecha del selector de calendario:
 -- el CSV la exporta según la configuración regional de la hoja (DD/MM/YYYY o YYYY-MM-DD).
