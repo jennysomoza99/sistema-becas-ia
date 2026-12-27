@@ -1,0 +1,18 @@
+name: sistema_becas
+version: '1.0.0'
+config-version: 2
+profile: sistema_becas
+
+model-paths: ["models"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  sistema_becas:
+    staging:
+      +materialized: view
+    quarantine:
+      +materialized: table
+    marts:
+      +materialized: table

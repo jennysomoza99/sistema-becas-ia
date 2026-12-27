@@ -1,0 +1,25 @@
+version: 2
+
+models:
+  - name: stg_sis_students
+    columns:
+      - name: student_code
+        tests: [unique, not_null]
+
+  - name: stg_sis_grades
+    description: Notas crudas tipadas, una fila por fila exportada, con motivo de rechazo.
+    columns:
+      - name: grade_row_id
+        tests: [unique, not_null]
+      - name: term
+        tests:
+          - accepted_values:
+              values: ['T1', 'T2', 'T3', 'NF']
+      - name: subject_name
+        tests:
+          - accepted_values:
+              values: ['Lenguaje', 'Matemáticas', 'Sociales', 'Ciencias', 'Inglés']
+      - name: rejection_reason
+        tests:
+          - accepted_values:
+              values: ['NOTA_NULA', 'NOTA_FUERA_DE_RANGO', 'ESTUDIANTE_INEXISTENTE', 'DUPLICADO']

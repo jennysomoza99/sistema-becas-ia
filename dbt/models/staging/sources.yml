@@ -1,0 +1,17 @@
+version: 2
+
+sources:
+  - name: sis
+    description: Exportación del sistema académico del colegio (SIS) y configuración del agente.
+    database: BOOTCAMP
+    schema: STUDENT_JENNYSOMOZA
+    tables:
+      - name: raw_sis_grades
+        identifier: RAW_SIS_GRADES
+        description: Notas crudas. Grano esperado = estudiante x año x periodo x materia.
+      - name: sis_students
+        identifier: SIS_STUDENTS
+        description: Estudiantes matriculados según el SIS.
+      - name: eligibility_rules
+        identifier: ELIGIBILITY_RULES
+        description: Reglas de elegibilidad por institución (umbrales de R3 y R9 en params).

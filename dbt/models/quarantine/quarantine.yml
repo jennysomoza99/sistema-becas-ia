@@ -1,0 +1,10 @@
+version: 2
+
+models:
+  - name: sis_grades_quarantine
+    description: Filas rechazadas del SIS con su motivo.
+    columns:
+      - name: grade_row_id
+        tests: [unique, not_null]
+      - name: rejection_reason
+        tests: [not_null]
