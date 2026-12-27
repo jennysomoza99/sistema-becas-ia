@@ -1,0 +1,58 @@
+05:16:51  Running with dbt=1.13.0-b1
+05:16:56  Registered adapter: snowflake=1.12.6
+05:16:59  Found 4 models, 19 data tests, 3 sources, 570 macros
+05:16:59  
+05:16:59  Concurrency: 4 threads (target='dev')
+05:16:59  
+05:17:21  1 of 23 START sql view model STUDENT_JENNYSOMOZA.stg_sis_students .............. [RUN]
+05:17:25  1 of 23 OK created sql view model STUDENT_JENNYSOMOZA.stg_sis_students ......... [SUCCESS 1 in 3.46s]
+05:17:25  3 of 23 START test unique_stg_sis_students_student_code ........................ [RUN]
+05:17:25  2 of 23 START test not_null_stg_sis_students_student_code ...................... [RUN]
+05:17:29  2 of 23 PASS not_null_stg_sis_students_student_code ............................ [PASS in 3.90s]
+05:17:32  3 of 23 PASS unique_stg_sis_students_student_code .............................. [PASS in 7.56s]
+05:17:32  4 of 23 START sql view model STUDENT_JENNYSOMOZA.stg_sis_grades ................ [RUN]
+05:17:36  4 of 23 OK created sql view model STUDENT_JENNYSOMOZA.stg_sis_grades ........... [SUCCESS 1 in 3.97s]
+05:17:36  5 of 23 START test accepted_values_stg_sis_grades_rejection_reason__NOTA_NULA__NOTA_FUERA_DE_RANGO__ESTUDIANTE_INEXISTENTE__DUPLICADO  [RUN]
+05:17:36  7 of 23 START test accepted_values_stg_sis_grades_term__T1__T2__T3__NF ......... [RUN]
+05:17:36  6 of 23 START test accepted_values_stg_sis_grades_subject_name__Lenguaje__Matem_ticas__Sociales__Ciencias__Ingl_s  [RUN]
+05:17:36  8 of 23 START test not_null_stg_sis_grades_grade_row_id ........................ [RUN]
+05:17:37  8 of 23 PASS not_null_stg_sis_grades_grade_row_id .............................. [PASS in 0.59s]
+05:17:37  9 of 23 START test unique_stg_sis_grades_grade_row_id .......................... [RUN]
+05:17:37  7 of 23 PASS accepted_values_stg_sis_grades_term__T1__T2__T3__NF ............... [PASS in 0.80s]
+05:17:37  6 of 23 PASS accepted_values_stg_sis_grades_subject_name__Lenguaje__Matem_ticas__Sociales__Ciencias__Ingl_s  [PASS in 0.82s]
+05:17:38  9 of 23 PASS unique_stg_sis_grades_grade_row_id ................................ [PASS in 0.54s]
+05:17:38  5 of 23 PASS accepted_values_stg_sis_grades_rejection_reason__NOTA_NULA__NOTA_FUERA_DE_RANGO__ESTUDIANTE_INEXISTENTE__DUPLICADO  [PASS in 1.24s]
+05:17:38  11 of 23 START sql table model STUDENT_JENNYSOMOZA.sis_grades_quarantine ....... [RUN]
+05:17:38  10 of 23 START sql table model STUDENT_JENNYSOMOZA.mart_student_yearly_grades .. [RUN]
+05:17:39  11 of 23 OK created sql table model STUDENT_JENNYSOMOZA.sis_grades_quarantine .. [SUCCESS 1000 in 1.59s]
+05:17:39  14 of 23 START test not_null_sis_grades_quarantine_rejection_reason ............ [RUN]
+05:17:39  13 of 23 START test not_null_sis_grades_quarantine_grade_row_id ................ [RUN]
+05:17:39  12 of 23 START test assert_no_rows_lost ........................................ [RUN]
+05:17:39  10 of 23 OK created sql table model STUDENT_JENNYSOMOZA.mart_student_yearly_grades  [SUCCESS 60000 in 1.69s]
+05:17:39  15 of 23 START test unique_sis_grades_quarantine_grade_row_id .................. [RUN]
+05:17:40  13 of 23 PASS not_null_sis_grades_quarantine_grade_row_id ...................... [PASS in 0.37s]
+05:17:40  16 of 23 START test not_null_mart_student_yearly_grades_avg_final_grade ........ [RUN]
+05:17:40  15 of 23 PASS unique_sis_grades_quarantine_grade_row_id ........................ [PASS in 0.33s]
+05:17:40  17 of 23 START test not_null_mart_student_yearly_grades_r3_min_average ......... [RUN]
+05:17:40  14 of 23 PASS not_null_sis_grades_quarantine_rejection_reason .................. [PASS in 0.49s]
+05:17:40  18 of 23 START test not_null_mart_student_yearly_grades_r9_passing_grade ....... [RUN]
+05:17:40  16 of 23 PASS not_null_mart_student_yearly_grades_avg_final_grade .............. [PASS in 0.39s]
+05:17:40  12 of 23 PASS assert_no_rows_lost .............................................. [PASS in 0.77s]
+05:17:40  19 of 23 START test not_null_mart_student_yearly_grades_student_code ........... [RUN]
+05:17:40  20 of 23 START test relationships_mart_student_yearly_grades_student_code__student_code__ref_stg_sis_students_  [RUN]
+05:17:40  17 of 23 PASS not_null_mart_student_yearly_grades_r3_min_average ............... [PASS in 0.46s]
+05:17:40  21 of 23 START test unique_combination_mart_student_yearly_grades_institution_id__student_code__academic_year  [RUN]
+05:17:40  18 of 23 PASS not_null_mart_student_yearly_grades_r9_passing_grade ............. [PASS in 0.49s]
+05:17:40  22 of 23 START test value_between_mart_student_yearly_grades_avg_final_grade__10__0  [RUN]
+05:17:40  19 of 23 PASS not_null_mart_student_yearly_grades_student_code ................. [PASS in 0.41s]
+05:17:40  23 of 23 START test value_between_mart_student_yearly_grades_subjects_count__5__5  [RUN]
+05:17:40  21 of 23 PASS unique_combination_mart_student_yearly_grades_institution_id__student_code__academic_year  [PASS in 0.35s]
+05:17:41  22 of 23 PASS value_between_mart_student_yearly_grades_avg_final_grade__10__0 .. [PASS in 0.29s]
+05:17:41  20 of 23 PASS relationships_mart_student_yearly_grades_student_code__student_code__ref_stg_sis_students_  [PASS in 0.52s]
+05:17:41  23 of 23 PASS value_between_mart_student_yearly_grades_subjects_count__5__5 .... [PASS in 0.26s]
+05:17:43  
+05:17:43  Finished running 2 table models, 19 data tests, 2 view models in 0 hours 0 minutes and 43.51 seconds (43.51s).
+05:17:43  
+05:17:43  Completed successfully
+05:17:43  
+05:17:43  Done. PASS=23 WARN=0 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=23
