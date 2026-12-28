@@ -38,61 +38,7 @@ dismiss or reject an alert, or approve an exception to a rule, and the agent rec
 
 ## 3. Architecture
 
-```mermaid
-flowchart LR
-    subgraph SRC["Sources"]
-        direction TB
-        DOCS["Scanned documents<br/>PDF · JPG"]
-        PHOTOS["Home photos"]
-        CSV["Interview CSV"]
-        SIS[("School records<br/>1.2M rows")]
-    end
-
-    subgraph AI["Cortex AI · new files only"]
-        direction TB
-        PARSE["AI_PARSE_DOCUMENT"]
-        EXTRACT["AI_EXTRACT<br/>versioned prompts"]
-        VISION["AI_COMPLETE<br/>photo analysis"]
-    end
-
-    subgraph DBT["dbt"]
-        direction TB
-        MART["Staging → Quarantine → Mart<br/>23 tests"]
-    end
-
-    subgraph AGENT["Triage agent · SQL"]
-        direction TB
-        TABLES["Clean tables"]
-        RULES["Rules & alerts"]
-        DECIDE["Decision<br/>+ action log"]
-        JUSTIFY["Justification<br/>template or AI_COMPLETE"]
-    end
-
-    subgraph UI["Committee"]
-        direction TB
-        APP["Streamlit app"]
-        HUMAN["Human review<br/>alerts · exceptions"]
-    end
-
-    DOCS --> PARSE --> EXTRACT --> TABLES
-    PHOTOS --> VISION --> TABLES
-    CSV --> TABLES
-    SIS --> MART --> RULES
-    TABLES --> RULES --> DECIDE --> JUSTIFY --> APP
-    APP --> HUMAN
-    HUMAN -. recalculate .-> DECIDE
-
-    classDef src fill:#EEF2F7,stroke:#8A9BB0,color:#1F2D3D
-    classDef ai fill:#E8F1FB,stroke:#4A90D9,color:#1F2D3D
-    classDef sql fill:#EAF6EE,stroke:#4CAF7A,color:#1F2D3D
-    classDef dbt fill:#FFF4E5,stroke:#F0A04B,color:#1F2D3D
-    classDef ui fill:#F3EEFA,stroke:#8E6CC8,color:#1F2D3D
-    class DOCS,PHOTOS,CSV,SIS src
-    class PARSE,EXTRACT,VISION ai
-    class TABLES,RULES,DECIDE,JUSTIFY sql
-    class MART dbt
-    class APP,HUMAN ui
-```
+![Architecture of the scholarship triage agent on Snowflake](docs/Arquitectura.png)
 
 `SP_RUN_PIPELINE('EXTERNADO_SJ')` runs the 10 steps in order:
 inventory → parse → photos → classify → extract → interviews → load → review queue → decide → justify.
