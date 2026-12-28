@@ -44,8 +44,10 @@ No step of this demo calls AI, except the optional step 6b.
 1. Select APP_133 → Applications → *Approve an exception* → R5 · Family.
 2. Reason: "Committee approves income exception: two children in the program." Click **Approve exception**.
 3. Review queue tab → **Recalculate decisions**.
-4. Back on Applications, APP_133 moved to the next stage: R5 shows "Exception approved" (yellow).
-   The new action uses a template, so there is no AI cost.
+4. Back on Applications, APP_133 is no longer escalated: R5 shows "Exception approved" (yellow) and the
+   action changes to **Waiting for parent interview**. Stage 1 is complete; it reaches stage 2 when the
+   interview is recorded, and the family must bring the missing water bill. The new action uses a template,
+   so there is no AI cost.
 
 **b) Optional: update justification.** This is only needed if the new action is justified with AI.
 The app shows a warning and asks for confirmation before making 1 AI call.
@@ -55,7 +57,7 @@ The app shows a warning and asks for confirmation before making 1 AI call.
 
 ## 7. Data at scale with dbt (45 s)
 - `RAW_SIS_GRADES`: 1,201,060 rows (student × year × term × subject).
-- `dbt build`: 23 / 23 tests pass, 1,000 bad rows go to quarantine, and the mart has 60,003 rows
+- `dbt build`: PASS=23 (4 models + 19 data tests), 1,000 bad rows go to quarantine, and the mart has 60,003 rows
   (`docs/dbt_build_output.txt`).
 - The R3/R9 thresholds come from `ELIGIBILITY_RULES` per institution, not from the code.
 

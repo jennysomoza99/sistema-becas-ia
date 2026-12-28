@@ -74,7 +74,7 @@ synthetic (`sql/13_sis_synthetic_grades.sql`, deterministic) plus the real appli
 | `sis_grades_quarantine` | table | 1,000 |
 | `mart_student_yearly_grades` | table | 60,003 (student × year; R3/R9 thresholds read from `ELIGIBILITY_RULES` per institution) |
 
-**dbt build: 23 / 23 tests passed.** The tests cover unique keys, not null, relationships, accepted
+**dbt build: PASS=23 ERROR=0 (4 models + 19 data tests).** The tests cover unique keys, not null, relationships, accepted
 values, the 0–10 range, 5 subjects per student-year, and a reconciliation test (valid + quarantined = raw).
 Full output: [`docs/dbt_build_output.txt`](docs/dbt_build_output.txt).
 
@@ -236,6 +236,10 @@ dbt build --project-dir dbt
 
 ## 10. Limitations and next steps
 
+- **Digital application form.** The school's own socioeconomic form could be captured digitally (a web
+  form), so it would no longer need AI to be read. It is kept as a scanned document on purpose, to
+  connect document AI with the rest of the pipeline. AI remains necessary for the documents the school
+  does not control: income certificates, utility bills, report cards from other schools and home photos.
 - **Multiple institutions.** The configuration is already per institution (rules, prompts, fees,
   actions). For production: one role per institution, a **row access policy** on `institution_id`,
   and the Streamlit app with caller's rights, so each committee only sees its own students.

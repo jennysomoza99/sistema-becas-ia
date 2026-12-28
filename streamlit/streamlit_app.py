@@ -20,6 +20,8 @@ APP_ROLE = "AI_AGENTS_JENNYSOMOZA9912497"   # owner of the project tables
 st.set_page_config(page_title="Scholarship triage", layout="wide")
 conn = st.connection("snowflake", ttl=os.getenv("SNOWFLAKE_CONNECTION_TTL"))
 session = conn.session()
+# The procedures run with caller's rights and use unqualified table names: set the schema.
+session.use_schema(DB)
 
 # The app runs with the role chosen when it is launched (it cannot switch roles itself).
 current_role = session.sql("SELECT CURRENT_ROLE()").collect()[0][0]
@@ -409,7 +411,9 @@ with tab_apps:
             failed = rule_rows[(rule_rows["_raw"] == "FAIL")
                                & rule_rows["_rule_id"].map(lambda x: bool(rule_cfg["EXCEPTIONABLE"].get(x, False)))]
             if failed.empty:
-                st.caption("No failed rule that allows an exception in this application.")
+                st.caption("Exceptions apply to eligibility rules that failed and allow an exception "
+                           "(ELIGIBILITY_RULES.exceptionable). None in this application. "
+                           "Document problems are alerts: review them in the Review queue tab.")
             for _, fr in failed.iterrows():
                 rule_id, student = fr["_rule_id"], fr["_student"]
                 with st.container(border=True):
@@ -477,7 +481,8 @@ with tab_queue:
         if alert["IS_CLOSED"]:
             st.info("This application is closed: changing this alert does not change its decision.")
         if alert["STATUS"] == "PENDING":
-            with st.form("resolve"):
+            # One form per alert and cleared on submit, so a note can never be reused on another alert.
+            with st.form(f"resolve_{task_id}", clear_on_submit=True):
                 choice = st.radio("Decision", ["RESOLVED", "DISMISSED", "REJECTED"], horizontal=True,
                                   format_func={"RESOLVED": "Resolve", "DISMISSED": "Dismiss",
                                                "REJECTED": "Reject application"}.get)
@@ -556,7 +561,9 @@ with tab_log:
             if r["EXECUTION_OUTCOME"] == "NEW_DECISION":
                 return f"First decision: {new}"
             prev = ACTIONS.get(ev.get("previous_action"), ev.get("previous_action"))
-            return f"Decision updated: {prev} → {new}" if prev != new else f"Decision details updated ({new})"
+            if prev != new:
+                return f"Decision updated: {prev} → {new}"
+            return f"Same action ({new}); its rules or alerts changed"
         if r["ACTION_EXECUTED"] == "ENQUEUE_REVIEW":
             code = (r["AGENT_DECISION"] or "").removeprefix("ALERT_")
             return f"Sent to human review: {ALERTS.get(code, code)}"
@@ -582,6 +589,18 @@ with tab_log:
                                      "Who": "Agent", "What happened": log["What happened"]})
         timeline = (pd.concat([agent_events, review_events], ignore_index=True)
                     .sort_values("When", ascending=False).reset_index(drop=True))
+
+        # Explain "same action" updates with what happened to the same application in the same minute.
+        def with_cause(r):
+            if not r["What happened"].startswith("Same action"):
+                return r["What happened"]
+            same = timeline[(timeline["When"] == r["When"]) & (timeline["Application"] == r["Application"])
+                            & ~timeline["What happened"].str.startswith("Same action")
+                            & ~timeline["What happened"].str.startswith("Decision updated")]
+            causes = sorted(set(same["What happened"]))
+            return r["What happened"] + (" — after: " + "; ".join(causes) if causes else "")
+
+        timeline["What happened"] = timeline.apply(with_cause, axis=1)
         st.dataframe(styled(timeline, "Who", {"Agent": GREY}), hide_index=True, use_container_width=True,
                      column_config=WIDE)
         if not log.empty:
