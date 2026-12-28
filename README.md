@@ -39,22 +39,59 @@ dismiss or reject an alert, or approve an exception to a rule, and the agent rec
 ## 3. Architecture
 
 ```mermaid
-flowchart TB
-    A["1 · Documents arrive<br/>forms, report cards, certificates, bills,<br/>home-visit report and photos, interview CSV"]
-    B["2 · Cortex AI reads them (new files only)<br/>AI_PARSE_DOCUMENT · AI_EXTRACT · AI_COMPLETE vision"]
-    C["3 · Clean tables in SQL<br/>students, income, expenses, grades, visits"]
-    D["4 · Rules and alerts in SQL<br/>eligibility R1-R9, verified income, coverage"]
-    E["5 · Agent decision: SP_DECIDE_TRIAGE<br/>one action per application + action log"]
-    F["6 · Justification: SP_JUSTIFY_DECISIONS<br/>SQL template or AI_COMPLETE, validated in SQL"]
-    G["7 · Streamlit app for the committee"]
+flowchart LR
+    subgraph SRC["Sources"]
+        direction TB
+        DOCS["Scanned documents<br/>PDF · JPG"]
+        PHOTOS["Home photos"]
+        CSV["Interview CSV"]
+        SIS[("School records<br/>1.2M rows")]
+    end
 
-    S[("School records (SIS)<br/>1.2M grade rows")]
-    T["dbt: staging → quarantine → mart<br/>23 tests"]
-    H["Human review<br/>resolve / dismiss / reject alerts,<br/>approve exceptions"]
+    subgraph AI["Cortex AI · new files only"]
+        direction TB
+        PARSE["AI_PARSE_DOCUMENT"]
+        EXTRACT["AI_EXTRACT<br/>versioned prompts"]
+        VISION["AI_COMPLETE<br/>photo analysis"]
+    end
 
-    A --> B --> C --> D --> E --> F --> G
-    S --> T -->|official grades for R3 and R9| D
-    G --> H -->|recalculate| E
+    subgraph DBT["dbt"]
+        direction TB
+        MART["Staging → Quarantine → Mart<br/>23 tests"]
+    end
+
+    subgraph AGENT["Triage agent · SQL"]
+        direction TB
+        TABLES["Clean tables"]
+        RULES["Rules & alerts"]
+        DECIDE["Decision<br/>+ action log"]
+        JUSTIFY["Justification<br/>template or AI_COMPLETE"]
+    end
+
+    subgraph UI["Committee"]
+        direction TB
+        APP["Streamlit app"]
+        HUMAN["Human review<br/>alerts · exceptions"]
+    end
+
+    DOCS --> PARSE --> EXTRACT --> TABLES
+    PHOTOS --> VISION --> TABLES
+    CSV --> TABLES
+    SIS --> MART --> RULES
+    TABLES --> RULES --> DECIDE --> JUSTIFY --> APP
+    APP --> HUMAN
+    HUMAN -. recalculate .-> DECIDE
+
+    classDef src fill:#EEF2F7,stroke:#8A9BB0,color:#1F2D3D
+    classDef ai fill:#E8F1FB,stroke:#4A90D9,color:#1F2D3D
+    classDef sql fill:#EAF6EE,stroke:#4CAF7A,color:#1F2D3D
+    classDef dbt fill:#FFF4E5,stroke:#F0A04B,color:#1F2D3D
+    classDef ui fill:#F3EEFA,stroke:#8E6CC8,color:#1F2D3D
+    class DOCS,PHOTOS,CSV,SIS src
+    class PARSE,EXTRACT,VISION ai
+    class TABLES,RULES,DECIDE,JUSTIFY sql
+    class MART dbt
+    class APP,HUMAN ui
 ```
 
 `SP_RUN_PIPELINE('EXTERNADO_SJ')` runs the 10 steps in order:
