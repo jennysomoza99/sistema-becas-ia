@@ -1,5 +1,7 @@
 # Scholarship Triage Agent · Snowflake AI Bootcamp Capstone
 
+**Demo video:** https://youtu.be/UdUl6N73wys
+
 An AI agent built entirely on Snowflake that triages scholarship applications for a private school
 in El Salvador (Colegio Externado de San José). Families submit scanned forms, report cards, income
 certificates, utility bills and, later, a home-visit report with photos. The agent reads every
