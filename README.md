@@ -88,6 +88,38 @@ UNION ALL SELECT 'MART_STUDENT_YEARLY_GRADES', COUNT(*) FROM MART_STUDENT_YEARLY
 -- 1,201,060 | 1,200,060 | 1,000 | 60,003
 ```
 
+### Data sources
+
+| Data | Source | How to reproduce |
+|---|---|---|
+| Scholarship documents (3 real applications) | Provided by the school, anonymized. Not published in this repository because they contain family data | Upload any application folder to `APPLICATION_DOCS_STAGE` (`APP_xxx/…`) and run `CALL SP_RUN_PIPELINE('EXTERNADO_SJ');` |
+| Home-visit photos | Provided with the home-visit report | Upload to `HOME_PHOTOS_STAGE` |
+| Parent interviews | Google Form export (CSV) | Upload to `INTERVIEW_RESPONSES_STAGE` |
+| School records (1.2M rows) | **Synthetic generator:** `sql/13_sis_synthetic_grades.sql` (deterministic, the same rows on every run) + `sql/14_sis_link.sql` | Run both scripts, then `dbt build --project-dir dbt` |
+
+### What happens when a quality check fails
+
+1. **Bad rows are quarantined, not dropped.** The 1,000 bad rows are excluded from the mart and kept in
+   `SIS_GRADES_QUARANTINE` with their reason:
+
+   ```sql
+   SELECT rejection_reason, COUNT(*) FROM SIS_GRADES_QUARANTINE GROUP BY 1;
+   -- NOTA_FUERA_DE_RANGO 300 | DUPLICADO 300 | ESTUDIANTE_INEXISTENTE 200 | NOTA_NULA 200
+   ```
+
+2. **A failing test stops the build.** During development, the test
+   `value_between_mart_student_yearly_grades_subjects_count__5__5` **failed with 500 rows**: some
+   student-years had fewer than 5 subjects. The test exposed a bug: a bad copy of a grade (null or out of
+   range) was winning the duplicate check, so the valid original was dropped. The fix lets only valid rows
+   compete in de-duplication (`stg_sis_grades.sql`). After the fix, the build passes with
+   `PASS=23 ERROR=0` (`docs/dbt_build_output.txt`), and the reconciliation test `assert_no_rows_lost`
+   proves that valid + quarantined = raw.
+
+3. **AI output that fails validation is not published.** A justification that breaks a check (word limit,
+   wrong action or coverage, forbidden phrase, unknown citation) is stored with `is_valid = FALSE` in
+   `RAW_JUSTIFICATION_RESULTS` and never reaches the committee. This happened several times while tuning
+   the prompt; see `docs/prompt_history.md`.
+
 ## 5. Agent actions and human in the loop
 
 | Action | When |
@@ -109,6 +141,31 @@ UNION ALL SELECT 'MART_STUDENT_YEARLY_GRADES', COUNT(*) FROM MART_STUDENT_YEARLY
   when the missing document arrives.
 - **Human decisions:** from the Streamlit app a reviewer resolves, dismisses or rejects alerts and
   approves exceptions to a specific rule (`APPLICATION_EXCEPTIONS`), then clicks "Recalculate decisions".
+
+### Sample agent action
+
+APP_023, when its home-visit report and photos arrived (from `AGENT_ACTION_LOG`):
+
+| Field | Value |
+|---|---|
+| `logged_at` | 2026-12-25 23:50 |
+| `action_executed` | `DECIDE_TRIAGE` |
+| `agent_decision` | `SUGGEST_SCHOLARSHIP` |
+| `execution_outcome` | `DECISION_CHANGED` |
+| `evidence_summary` | `{"previous_action": "WAIT_HOME_VISIT", "final_stage": 3, "coverage_pct": 80, "decision_hash": "7515f7e1…", "run_id": "1de3a544…"}` |
+
+The same event appears in the app (**Agent history** tab) as
+"Decision updated: Waiting for home visit → Suggest scholarship". The **Applications** tab shows the
+evidence behind it: rules, coverage breakdown, a cited justification and the alerts.
+
+```sql
+SELECT logged_at, action_executed, agent_decision, execution_outcome, evidence_summary
+FROM AGENT_ACTION_LOG WHERE application_id = 'APP_023' ORDER BY logged_at;
+```
+
+**Demo data route: traceability.** In the **Traceability** tab every extracted field is traced back to
+its source file, page and verbatim quote (for example, the habitability "Buena" →
+`APP_023/doc_visita_domiciliar.pdf`, page 5).
 
 ## 6. Streamlit app (`streamlit/`)
 
