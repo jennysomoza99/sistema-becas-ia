@@ -14,7 +14,7 @@ SQL before they are used.
 
 ## 1. Problem
 
-Each year the school's committee reviews hundreds of applications by hand. Each one has 5 to 10 scanned
+Each year the school's committee reviews hundreds of applications by hand, and the process takes up to 2 months. Each one has 5 to 10 scanned
 documents in Spanish, with different formats, handwriting and photos. Staff must:
 
 - verify the declared income against the income certificates;
@@ -250,7 +250,121 @@ dbt build --project-dir dbt
 - **Small evaluation set.** 3 real cases. Next step: synthetic documents, whose ground truth is known
   by construction.
 
-## 11. Repository structure
+## 11. Design considerations
+
+### Scope
+
+| In scope (this version) | Out of scope (for now) |
+|---|---|
+| Document extraction for the current cycle (form, report card, income certificate, bills, home-visit report and photos) | Award notifications to families |
+| Eligibility rules, verified income and coverage % per family | Tuition discounts and payments |
+| Review queue, exceptions and committee app | Sharing data across institutions |
+| Official school records (1.2M grade rows) through dbt | Migrating the full historical archive of paper applications |
+
+### Data flow
+
+1. Files are uploaded to Snowflake internal stages (`APPLICATION_DOCS_STAGE`, `HOME_PHOTOS_STAGE`,
+   `INTERVIEW_RESPONSES_STAGE`).
+2. `RAW_STAGE_INVENTORY` records each file and its MD5. Only new or changed files continue.
+3. `AI_PARSE_DOCUMENT` → `RAW_PARSED_PAGES`. SQL classifies each document (`RAW_DOCUMENT_CLASSIFICATION`).
+   `AI_EXTRACT` → `RAW_EXTRACTION_RESULTS`. Photos: `AI_COMPLETE` → `RAW_PARSED_PHOTOS`.
+4. `SP_LOAD_TABLES` builds clean tables (`SCHOLARSHIP_APPLICATIONS`, `STUDENTS`, `DECLARED_INCOME`,
+   `INCOME_PROOFS`, `UTILITY_BILLS`, `ACADEMIC_RECORDS`, `PARENT_INTERVIEWS`, `HOME_VISITS`) and applies
+   `MANUAL_CORRECTIONS` on top of the AI values.
+5. dbt turns `RAW_SIS_GRADES` into `MART_STUDENT_YEARLY_GRADES`, which the rules read for active students.
+6. `TRIAGE_ALERTS` → `AGENT_REVIEW_QUEUE`; `SP_DECIDE_TRIAGE` → `TRIAGE_DECISIONS` + `AGENT_ACTION_LOG`;
+   `SP_JUSTIFY_DECISIONS` → justification.
+7. The Streamlit app reads these tables and writes the human decisions back (queue status, exceptions).
+
+All processing, including the AI models (Cortex AI), runs inside Snowflake. Documents never leave the account.
+
+### Low-quality input and contradictions
+
+| Situation | What the agent does |
+|---|---|
+| A field cannot be read (AI returns `NOT_FOUND`) | The rule that needs it becomes *Missing data*. After the interview the application goes to *Incomplete after interview* and is never auto-decided |
+| An amount cannot be converted to a number | `MONTO_NO_LEGIBLE` alert for human review |
+| A required document is missing (report card, water or electricity bill) | Alert that blocks stage 2. The justification lists what the family must bring to the interview |
+| A wrong document (e.g. report card from another grade or from this same school for a new student) | Blocks stage 1 → *Request document correction* |
+| The interview contradicts the form | Blocks the application → *Escalate: interview contradicts form* |
+| Home-visit income or expenses differ from the form by more than 15 % | Informational alerts for the reviewer |
+| The habitability marked in the visit report does not match the level AI assigns to most photos | Informational alert `HABITABILIDAD_NO_COINCIDE` |
+| Report card differs from the official school record | Alert; the rules use the official record |
+| A value read by AI is wrong | Corrected in `MANUAL_CORRECTIONS`, which keeps the AI value, the corrected value, who corrected it and why |
+
+AI_EXTRACT does not return a confidence score. Instead, low-quality input is detected through
+`NOT_FOUND` values, failed conversions and cross-document checks.
+
+### Human authority over decisions
+
+- The agent **suggests**; it never awards. The final action is "Suggest scholarship", and the coverage is
+  "suggested, subject to committee approval".
+- Exceptions to rules, rejections and alert resolutions are human actions only, with the user and a
+  reason recorded.
+- Income above the limit and contradictory interviews are always escalated to the committee.
+
+### Reproducibility
+
+- Every extraction stores the prompt version used (`RAW_EXTRACTION_RUNS`). Every justification stores the
+  prompt, model, version, raw answer and validation result (`RAW_JUSTIFICATION_RESULTS`).
+- Every decision stores the result of each rule, the rule parameters, the coverage calculation, the
+  open alerts and the human decisions, plus a `decision_hash` (`TRIAGE_DECISIONS`). Every change is
+  logged in `AGENT_ACTION_LOG`. Closed applications are frozen.
+- Prompts are versioned in `DOC_TYPE_CONFIG` (`docs/prompt_history.md`), and the code and dbt models
+  are versioned in Git.
+- Gap: rule parameters (`ELIGIBILITY_RULES`, `COVERAGE_RULES`) are updated in place. They are
+  snapshotted inside each decision, but a versioned rules table would be the next step.
+
+### Privacy, ethics and fairness
+
+- **In place:**
+  - the sample documents are anonymized;
+  - processing stays inside Snowflake;
+  - access goes through a dedicated role;
+  - every human action is attributed to a user.
+- **Fairness by design:**
+  - decisions use only program rules (grades, verified income, documents, home visit);
+  - no rule uses gender, address or other personal attributes (a gender hint is only used to match an
+    income certificate to the right guardian);
+  - the AI writes text but does not decide.
+- **Next steps for production:**
+  - masking policies on names and income for roles that do not need them;
+  - row access policies per institution;
+  - explicit family consent for photos;
+  - periodic bias audits of outcomes (coverage by grade level and by family composition).
+
+### User roles
+
+| Role | What the system provides |
+|---|---|
+| Scholarship committee | Applications tab: decision, justification, coverage breakdown and rules; approves exceptions and rejects applications |
+| Social outreach coordinator | Review queue: prioritized alerts with evidence; records the interview and home visit; resolves or dismisses alerts |
+| Reviewer of extracted data | Traceability tab: compare each value with its source quote. Labeling tab: mark values Correct / Wrong to **measure** accuracy (`EXTRACTION_GROUND_TRUTH`; it does not change decisions). To **fix** a value the agent uses, add it to `MANUAL_CORRECTIONS` (currently with SQL; an in-app correction form is a next step) |
+| Data engineer / admin | Prompts, rules, fees and actions as configuration tables; pipeline runs and the dbt project |
+
+### Success metrics
+
+| Metric | Result in this prototype | Target for a pilot |
+|---|---|---|
+| Extraction accuracy (labeled fields) | 94.1 % (80 / 85) | ≥ 95 % |
+| Decisions matching the expected outcome | 3 / 3 | ≥ 95 % on a labeled sample |
+| Decisions with a cited justification and a full rule trace | 100 % | 100 % |
+| AI calls when nothing changed | 0 | 0 |
+| Time to complete the review process | Today, up to 2 months (manual process) | Measure in a pilot; the agent processes an application's documents in one pipeline run |
+
+Baseline: the school's manual process currently takes up to 2 months to complete. The pilot should
+measure the new end-to-end time against that baseline.
+
+### Terminology
+
+- **Coverage %:** the share of the monthly tuition the scholarship covers. The program's coverage
+  categories correspond to the levels produced by `ROUND_COVERAGE` (`COVERAGE_RULES`).
+- **OCR (optical character recognition):** done here by `AI_PARSE_DOCUMENT`.
+- **LLM (large language model):** used through Cortex `AI_EXTRACT` and `AI_COMPLETE`.
+- **dbt (data build tool):** SQL transformations with tests.
+- **SIS (student information system):** the school's official academic records.
+
+## 12. Repository structure
 
 ```
 sql/         Snowflake objects and procedures (run order above)
